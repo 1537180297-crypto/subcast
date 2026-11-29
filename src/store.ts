@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api, type Episode, type Show } from "./lib/api";
-import { invalidateEpisodes } from "./lib/cache";
+import { invalidateEpisodes, setShowEpisodes } from "./lib/cache";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { setLang, setTranslateNames, t } from "./lib/i18n";
 import type { Aligned, AlignStatus } from "./lib/timemap";
@@ -8,6 +8,7 @@ import type { Aligned, AlignStatus } from "./lib/timemap";
 export type View =
   | { kind: "latest" }
   | { kind: "recent" }
+  | { kind: "singles" }
   | { kind: "stats" }
   | { kind: "discover" }
   | { kind: "downloads" }
@@ -40,6 +41,7 @@ interface State {
   uiBuild?: number | null;
   settings: Settings;
   shows: Show[];
+  singleCount: number;
   view: View;
   history: View[];
   future: View[];
@@ -84,6 +86,7 @@ interface State {
   back(): void;
   forward(): void;
   reloadShows(): Promise<void>;
+  reloadSingles(): Promise<void>;
   /** `lazy`: for text being typed. The change shows at once; the disk write waits until typing pauses. */
   saveSettings(patch: Partial<Settings>, lazy?: boolean): Promise<void>;
   openEpisode(ep: Episode): void;
@@ -116,6 +119,7 @@ export const useStore = create<State>((set, get) => ({
   speaking: false,
   settings: DEFAULTS,
   shows: [],
+  singleCount: 0,
   view: { kind: "latest" },
   history: [],
   future: [],
@@ -130,11 +134,16 @@ export const useStore = create<State>((set, get) => ({
   addOpen: false,
   manageOpen: false,
   async init() {
-    const [settings, shows] = await Promise.all([loadSettings(), api.listShows()]);
+    const [settings, shows, singles] = await Promise.all([
+      loadSettings(),
+      api.listShows(),
+      api.listEpisodes("single", 300).catch(() => [] as Episode[]),
+    ]);
     setLang(settings.uiLang);
     setTranslateNames(settings.translateShowNames);
     void api.setMenuLabels([t("设置…")]).catch(() => {});
-    set({ settings, shows, ready: true });
+    setShowEpisodes("single", singles);
+    set({ settings, shows, singleCount: singles.length, ready: true });
     void api.dbDataVersion().then((v) => { lastDbVersion = v; }).catch(() => {});
     void get().checkUpdates();
     // Periodically, and when the window comes back after a while (the app may sit in the background for hours).
@@ -190,6 +199,13 @@ export const useStore = create<State>((set, get) => ({
       invalidateEpisodes();
       set({ shows });
     }
+    void get().reloadSingles();
+  },
+  async reloadSingles() {
+    const singles = await api.listEpisodes("single", 300).catch(() => null);
+    if (!singles) return;
+    setShowEpisodes("single", singles);
+    if (singles.length !== get().singleCount) set({ singleCount: singles.length });
   },
   async saveSettings(patch, lazy) {
     const settings = { ...get().settings, ...patch };

@@ -288,6 +288,19 @@ function useShowSubscription(ep: Episode) {
       await reloadShows();
       scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: showName(r.show.title) }));
+      if (ep.showId === "single") {
+        void useStore.getState().reloadSingles();
+        const stillThere = await api.getEpisode(ep.id).catch(() => null);
+        if (!stillThere) {
+          const list = await api.listEpisodes(r.show.id, 300).catch(() => [] as Episode[]);
+          const merged = list.find((x) => (ep.videoId && x.videoId === ep.videoId) || (ep.guid && x.guid === ep.guid));
+          if (merged) {
+            const st = useStore.getState();
+            if (st.current?.id === ep.id) st.set({ current: { ...merged, progress: st.time || merged.progress } });
+            st.go({ kind: "episode", id: merged.id });
+          }
+        }
+      }
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
   };
@@ -305,7 +318,7 @@ function useShowSubscription(ep: Episode) {
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
   };
-  return { canSub, subscribed, busy, subscribe, unsubscribe };
+  return { canSub, subscribed, busy, input, subscribe, unsubscribe };
 }
 
 /** Overflow menu on the episode header so secondary actions never crowd the title. */
@@ -583,7 +596,15 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
           <div className="ep-title-block">
             <div className="ep-title">
               <p className="meta-line">
-                {[ep.showTitle && ep.showId !== "single" ? (hasShow ? <button key="s" className="show-link" title={t("查看这档节目的全部单集")} onClick={() => go({ kind: "show", id: ep.showId })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>) : null, date(ep.published), duration(ep.duration)].filter(Boolean).map((x, i) => <span key={i}>{i > 0 && " · "}{x}</span>)}
+                {[
+                  ep.showTitle
+                    ? ep.showId !== "single"
+                      ? (hasShow ? <button key="s" className="show-link" title={t("查看这档节目的全部单集")} onClick={() => go({ kind: "show", id: ep.showId })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>)
+                      : (sub.input ? <button key="s" className="show-link" title={t("查看这个频道")} onClick={() => go({ kind: "channel", input: sub.input! })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>)
+                    : null,
+                  date(ep.published),
+                  duration(ep.duration),
+                ].filter(Boolean).map((x, i) => <span key={i}>{i > 0 && " · "}{x}</span>)}
                 {sub.canSub && !sub.subscribed && (
                   <button type="button" className="ep-sub-inline" disabled={sub.busy} onClick={() => void sub.subscribe()} title={t("订阅这个节目")}>
                     {sub.busy ? <Loader2 size={11} className="spin" /> : <Plus size={11} />} {t("订阅")}
