@@ -21,6 +21,7 @@ import { MonthFilter, useMonthFilter } from "./MonthFilter";
 import { clearQueue, playAll, useLibrary } from "../lib/library";
 import { recommend, type Recommendation } from "../lib/recommend";
 import { isInProgress, isWatched, markShowAllWatched, markWatched, useEpisodeWatch, useWatched } from "../lib/watched";
+import { recordFeatureUsed } from "../lib/launchTips";
 import {
   getEpisodesCached,
   getHomeEpisodes,
@@ -115,9 +116,15 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove
   return (
     <div className={`ep-item ${isPlaying ? "playing" : ""} state-${status} ${status === "watched" ? "played" : ""}`} role="button" tabIndex={0} onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
       <div className={`ep-thumb ${ep.videoId ? "video" : "square"}`}>
+        {!ep.videoId && ep.cover && <img className="thumb-bg" src={ep.cover} alt="" aria-hidden="true" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
         {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" onError={(e) => {
           const i = e.currentTarget;
-          if (ep.videoId && !i.dataset.f) { i.dataset.f = "1"; i.src = `https://i.ytimg.com/vi/${ep.videoId}/mqdefault.jpg`; } else i.style.visibility = "hidden";
+          if (ep.videoId && !i.dataset.f) { i.dataset.f = "1"; i.src = `https://i.ytimg.com/vi/${ep.videoId}/mqdefault.jpg`; }
+          else {
+            i.style.visibility = "hidden";
+            const bg = i.parentElement?.querySelector<HTMLElement>(".thumb-bg");
+            if (bg) bg.style.display = "none";
+          }
         }} /> : <div className="cover-fallback" />}
         {(ep.audioUrl || ep.videoId) && (
           <button
@@ -292,7 +299,12 @@ function EpisodeCard({ ep, wide }: { ep: Episode; wide?: boolean }) {
   return (
     <div className={`ep-card ${wide ? "wide" : ""} state-${status}`} role="button" tabIndex={0} onClick={() => openEpisode(ep)} onKeyDown={(e) => e.key === "Enter" && openEpisode(ep)}>
       <div className={`ep-thumb ${ep.videoId ? "video" : "square"}`}>
-        {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" /> : <div className="cover-fallback" />}
+        {!ep.videoId && ep.cover && <img className="thumb-bg" src={ep.cover} alt="" aria-hidden="true" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
+        {ep.cover ? <img className="thumb-img" src={ep.cover} alt="" loading="lazy" decoding="async" onError={(e) => {
+          e.currentTarget.style.visibility = "hidden";
+          const bg = e.currentTarget.parentElement?.querySelector<HTMLElement>(".thumb-bg");
+          if (bg) bg.style.display = "none";
+        }} /> : <div className="cover-fallback" />}
         {status === "watched" && <span className="thumb-done" aria-label={t("已看")}><Check size={11} strokeWidth={3} /></span>}
         {showBar && <span className="thumb-bar"><span style={{ width: `${pct}%` }} /></span>}
         {(ownSubs(ep) || shared) && <span className="thumb-subs">{t("有字幕")}</span>}
@@ -913,6 +925,8 @@ export function DiscoverView() {
         return;
       }
       setOptimistic((prev) => dropInput(prev, input));
+      recordFeatureUsed("searchSubscribe");
+      if (r.show) useStore.getState().markJustSubscribed(r.show.id);
       scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: title }));
     } catch (err) {
@@ -983,6 +997,8 @@ export function ChannelView({ input }: { input: string }) {
       const r = await api.addSubscription(input);
       await reloadShows();
       if (!r.show || !subscriptionVisible(input, r.show, useStore.getState().shows)) { notify(t("没有订上，再试一次")); return; }
+      recordFeatureUsed("searchSubscribe");
+      useStore.getState().markJustSubscribed(r.show.id);
       scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: pick ? pickName(pick) : r.show.title }));
       go({ kind: "show", id: r.show.id });

@@ -32,7 +32,7 @@ export interface PlayerHandle {
   episodeId?: string;
 }
 
-export type SettingsSection = "subtitles" | "ai" | "general" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network" | "sync";
+export type SettingsSection = "subtitles" | "ai" | "general" | "sync" | "advanced" | "learn" | "about" | "model" | "asr" | "reading" | "tts" | "shortcuts" | "storage" | "agents" | "network";
 
 interface State {
   speaking: boolean;
@@ -81,6 +81,14 @@ interface State {
   addOpen: boolean;
   /** The bulk "manage subscriptions" dialog is open. */
   manageOpen: boolean;
+  /** Full-screen first-install / About replay intro trailer overlay. */
+  introOpen: boolean;
+  /** In-app Changelog modal open state. */
+  changelogOpen: boolean;
+  /** Recently subscribed show ID for sidebar entry motion. */
+  justSubscribedId: string | null;
+  /** One-time celebratory completion toast for natural episode end. */
+  finishedCard: { id: string; title: string; prevCount: number; count: number; nonce: number } | null;
   init(): Promise<void>;
   go(view: View): void;
   back(): void;
@@ -95,6 +103,11 @@ interface State {
   /** A short message at the bottom; `action` adds a button (kept on screen longer). */
   notify(text: string, action?: { label: string; run: () => void }): void;
   openSettings(section?: SettingsSection): void;
+  openIntro(): void;
+  closeIntro(markSeen?: boolean): void;
+  openChangelog(): void;
+  closeChangelog(): void;
+  markJustSubscribed(showId: string): void;
   /** Checks every subscription for new episodes; tells the user when there are some. */
   checkUpdates(): Promise<void>;
   lastChecked: number;
@@ -104,6 +117,7 @@ interface State {
 const CHECK_EVERY = 30 * 60_000;
 
 let toastTimer: number | undefined;
+let subMotionTimer: number | undefined;
 let lastDbVersion = 0;
 
 function sameView(a: View, b: View): boolean {
@@ -133,6 +147,10 @@ export const useStore = create<State>((set, get) => ({
   settingsOpen: false,
   addOpen: false,
   manageOpen: false,
+  introOpen: false,
+  changelogOpen: false,
+  justSubscribedId: null,
+  finishedCard: null,
   async init() {
     const [settings, shows, singles] = await Promise.all([
       loadSettings(),
@@ -234,6 +252,29 @@ export const useStore = create<State>((set, get) => ({
   openSettings(section) {
     set((s) => ({ settingsSection: section, settingsNonce: (s.settingsNonce ?? 0) + 1 }));
     get().go({ kind: "settings" });
+  },
+  openIntro() {
+    set({ introOpen: true });
+  },
+  closeIntro(markSeen = true) {
+    set({ introOpen: false });
+    if (!markSeen) return;
+    const prev = get().settings.launchTips ?? { index: 0, used: [], dismissed: 0 };
+    const today = new Date().toLocaleDateString("sv");
+    void get().saveSettings({ introSeen: true, launchTips: { ...prev, lastIntroDay: today } });
+  },
+  openChangelog() {
+    set({ changelogOpen: true });
+  },
+  closeChangelog() {
+    set({ changelogOpen: false });
+  },
+  markJustSubscribed(showId) {
+    set({ justSubscribedId: showId });
+    window.clearTimeout(subMotionTimer);
+    subMotionTimer = window.setTimeout(() => {
+      if (get().justSubscribedId === showId) set({ justSubscribedId: null });
+    }, 1800);
   },
   set: (patch) => set(patch),
 }));

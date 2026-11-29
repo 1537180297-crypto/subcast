@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Loader2, RefreshCw, Settings2, Square, SquarePen } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
 import { askEpisode, summaryPrompt, transcriptForModel } from "../lib/ai";
+import { recordFeatureUsed } from "../lib/launchTips";
 import { t, tk } from "../lib/i18n";
 import { quickPrompts } from "../lib/settings";
 import { ChatPrefsDialog, ModelPicker, PromptMenu, promptIcon, shortModel } from "./ChatTools";
@@ -170,6 +171,7 @@ export function ChatPanel({ ep }: { ep: Episode }) {
 
   const ask = async (history: ChatMessage[]) => {
     try { await check(); } catch (e) { setSetupError(errorText(e)); return; }
+    recordFeatureUsed("aiQa");
     setSetupError(null);
     const model = `${t(provider!.name)} · ${shortModel(provider!.model)}`;
     save(history);

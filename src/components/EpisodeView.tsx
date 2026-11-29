@@ -41,8 +41,10 @@ import { SubtitleTune } from "./SubtitleTune";
 import { pieceAt, pieces } from "../lib/pieces";
 import { setSubLift } from "../lib/reading";
 import { subtitleModeFor } from "../lib/settings";
+import { isUntranslated } from "../lib/translationCheck";
 import { activeIndex, TranscriptPanel } from "./TranscriptPanel";
 import { LearnText, WordCard, useSubCard, useSubtitleMarks, type LearnMarks } from "./Learn";
+import { burstFavorite, reducedMotion } from "../lib/motion";
 
 type Tab = "transcript" | "deep" | "chat" | "summary";
 const TAB_NAMES: Record<Tab, string> = { transcript: tk("字幕"), deep: tk("乔木精读"), chat: tk("AI 问答"), summary: tk("AI 导读") };
@@ -61,6 +63,7 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   // Something only this audio has (an ad, most likely): say so instead of holding a line that isn't being said.
   const gapLeft = useStore((s) => (s.current?.id === ep.id && s.gapEnd && s.rawTime != null ? Math.ceil(s.gapEnd - s.rawTime) : 0));
   const segs = transcript?.segments;
@@ -81,6 +84,46 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   const held = useRef(livePos);
   if (!card) held.current = livePos;
   const pos = held.current;
+  const progRef = useRef<HTMLSpanElement>(null);
+  const segStart = segs?.[pos.i]?.start ?? 0;
+  const segEnd = segs?.[pos.i]?.end ?? 0;
+  const segOrigText = segs?.[pos.i]?.text ?? "";
+  const isPlayingHere = useStore((s) => s.current?.id === ep.id && s.playing);
+
+  useEffect(() => {
+    const el = progRef.current;
+    if (!el || reducedMotion()) return;
+    if (!segOrigText || pos.i < 0) {
+      el.style.transform = "scaleX(0)";
+      return;
+    }
+    const cjk = /[\u4e00-\u9fff]/.test(segOrigText);
+    const ps = pieces(segOrigText, cjk);
+    const totalLen = ps.reduce((acc, p) => acc + p.length, 0) || 1;
+    let accLen = 0;
+    for (let j = 0; j < pos.k; j++) accLen += ps[j]?.length ?? 0;
+    const pStart = accLen / totalLen;
+    const pLen = Math.max(0.05, (ps[pos.k]?.length ?? 1) / totalLen);
+    const dur = Math.max(0.5, segEnd - segStart);
+
+    const paint = () => {
+      const st = useStore.getState();
+      if (st.current?.id !== ep.id) return;
+      const overall = Math.min(1, Math.max(0, (st.time - segStart) / dur));
+      const frac = Math.min(1, Math.max(0, (overall - pStart) / pLen));
+      if (progRef.current) progRef.current.style.transform = `scaleX(${frac.toFixed(3)})`;
+    };
+    paint();
+    if (!isPlayingHere) return;
+    let raf = 0;
+    const loop = () => {
+      paint();
+      raf = window.requestAnimationFrame(loop);
+    };
+    raf = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(raf);
+  }, [ep.id, pos.i, pos.k, segStart, segEnd, segOrigText, isPlayingHere]);
+
   if (!transcript || mode === "off") return null;
   if (gapLeft > 0) return (
     <div className="asub asub-gap" aria-live="off">
@@ -94,22 +137,33 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   if (!seg) return null;
   const cjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
   const origPs = pieces(seg.text, cjk(seg.text));
-  const zh = items?.[i];
+  const zhRaw = items?.[i];
+  const zh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : undefined;
   const zhPs = zh ? pieces(zh, true) : [];
   // The translation has its own pieces; the matching one is at the same share of the block.
   const kz = zhPs.length ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9)) : 0;
   const nextSeg = segs[i + 1];
-  const nextZh = items?.[i + 1];
+  const nextZhRaw = items?.[i + 1];
+  const nextZh = nextSeg && nextZhRaw && !isUntranslated(nextSeg.text, nextZhRaw) ? nextZhRaw : undefined;
   const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined };
   const nextLine = k + 1 < origPs.length
     ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined }
     : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text))[0], zh: nextZh ? pieces(nextZh, true)[0] : undefined } : null;
-  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string, at: number) => (
-    <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"} data-i={at}>
-      {l.zh && mode !== "original" && <p className="sub-zh">{l.zh}</p>}
-      {(mode !== "translation" || !l.zh) && <p className="sub-orig"><SubText text={l.orig} marks={marks} /></p>}
-    </div>
-  );
+  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string, at: number) => {
+    const zhEl = l.zh && mode !== "original" ? <p key="zh" className="sub-zh">{l.zh}</p> : null;
+    const origEl =
+      mode !== "translation" || !l.zh ? (
+        <p key="orig" className="sub-orig">
+          <SubText text={l.orig} marks={marks} />
+          {role === "now" && <span className="asub-progress" ref={progRef} aria-hidden="true" />}
+        </p>
+      ) : null;
+    return (
+      <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"} data-i={at}>
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
+      </div>
+    );
+  };
   const onClick = (e: React.MouseEvent) => {
     const el = marks && (e.target as HTMLElement).closest<HTMLElement>(".lw");
     const at = Number(el?.closest<HTMLElement>("[data-i]")?.dataset.i);
@@ -143,6 +197,7 @@ function SubtitleLine({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const drag = useRef<{ y: number; lift: number; h: number; moved: boolean; word: HTMLElement | null; hadCard: boolean } | null>(null);
   const marks = useSubtitleMarks(ep.id);
   const { card, pick, close, busy } = useSubCard(ep.id);
@@ -163,10 +218,11 @@ function SubtitleLine({ ep }: { ep: Episode }) {
     const progress = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.5, seg.end - seg.start)));
     const cjk = /[一-鿿]/.test(seg.text);
     const zhRaw = items?.[i];
+    const validZh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : "";
     return {
       i,
       orig: pieceAt(seg.text, cjk, progress),
-      zh: zhRaw ? pieceAt(zhRaw, true, progress) : "",
+      zh: validZh ? pieceAt(validZh, true, progress) : "",
     };
   }));
   // While a word card is open the line holds still, so the word stays under it.
@@ -209,11 +265,12 @@ function SubtitleLine({ ep }: { ep: Episode }) {
     if (d.hadCard) return;
     click.current = window.setTimeout(() => useStore.getState().player?.toggle(), 260);
   };
+  const zhEl = cue.zh && mode !== "original" ? <p key="zh" className="sub-zh">{cue.zh}</p> : null;
+  const origEl = (mode !== "translation" || !cue.zh) ? <p key="orig" className="sub-orig"><SubText text={cue.orig} marks={marks} /></p> : null;
   return (
     <div className="subtitle-overlay">
       <div className={`sub-box ${dragging ? "dragging" : ""}${marks ? " sub-learn" : ""}`} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onDoubleClick={(e) => { e.stopPropagation(); window.clearTimeout(click.current); if (!(e.target as HTMLElement).closest(".lw")) setSubLift(0); }}>
-        {cue.zh && mode !== "original" && <p className="sub-zh">{cue.zh}</p>}
-        {(mode !== "translation" || !cue.zh) && <p className="sub-orig"><SubText text={cue.orig} marks={marks} /></p>}
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
       </div>
       {card && <WordCard target={card} ep={ep} onClose={close} className="over-video" />}
     </div>
@@ -621,7 +678,17 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               {titleZh && titleZh !== ep.title && <p className="orig-line clamp1">{ep.title}</p>}
             </div>
             {!panelOpen && <button className="round-btn" title={t("显示字幕栏（⌘\\）")} onClick={() => put({ panelOpen: true })}><PanelRightOpen size={15} /></button>}
-            <button className={`round-btn fav-btn ${fav ? "on" : ""}`} aria-pressed={fav} title={fav ? t("取消收藏") : t("收藏这一集")} onClick={() => toggleFavorite(ep)}><Bookmark size={15} fill={fav ? "currentColor" : "none"} /></button>
+            <button
+              className={`round-btn fav-btn ${fav ? "on" : ""}`}
+              aria-pressed={fav}
+              title={fav ? t("取消收藏") : t("收藏这一集")}
+              onClick={(e) => {
+                if (!fav) burstFavorite(e.currentTarget);
+                toggleFavorite(ep);
+              }}
+            >
+              <Bookmark size={15} fill={fav ? "currentColor" : "none"} />
+            </button>
             <DownloadButton ep={ep} />
             <EpisodeMoreMenu ep={ep} isCurrent={isCurrent} watched={watched} sub={sub} />
           </div>

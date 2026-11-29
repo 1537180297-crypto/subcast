@@ -17,11 +17,26 @@ import logoUrl from "../assets/logo.png";
 import { showIcon } from "./Lists";
 import { EqBars, SearchArt, useKonami, useTaps } from "./Illustrations";
 import { useDueCount } from "../lib/words";
+import { recordFeatureUsed } from "../lib/launchTips";
+import { LiveEqMeter } from "./LiveEqMeter";
 import { LoadingIcon, pressPlay } from "./Players";
 import { useVideoDock } from "./VideoDock";
 
 export function Sidebar() {
-  const { shows, singleCount, view, go, set, showAliases } = useStore(useShallow((s) => ({ shows: s.shows, singleCount: s.singleCount, view: s.view, go: s.go, set: s.set, showAliases: s.settings.showAliases })));
+  const { shows, singleCount, view, go, set, showAliases, current, playing, loadingSince, justSubscribedId } = useStore(
+    useShallow((s) => ({
+      shows: s.shows,
+      singleCount: s.singleCount,
+      view: s.view,
+      go: s.go,
+      set: s.set,
+      showAliases: s.settings.showAliases,
+      current: s.current,
+      playing: s.playing,
+      loadingSince: s.loadingSince,
+      justSubscribedId: s.justSubscribedId,
+    })),
+  );
   useLang((s) => s.lang);
   // Eggs: five quick clicks on the logo make it dance; the Konami code switches the seek bar to tape.
   const [dance, setDance] = useState(false);
@@ -50,7 +65,7 @@ export function Sidebar() {
   // A render function, not a component: defined inside Sidebar, a component would remount its button on
   // every render and swallow clicks that land mid-render.
   const nav = (v: View, icon: React.ReactNode, label: string, badge?: number) => (
-    <button key={v.kind} className={`nav ${is(v) ? "on" : ""}`} onClick={() => go(v)} title={rail ? (badge ? `${label} · ${badge}` : label) : undefined} aria-label={badge ? `${label} · ${badge}` : label}>
+    <button key={v.kind} data-nav={v.kind} className={`nav ${is(v) ? "on" : ""}`} onClick={() => go(v)} title={rail ? (badge ? `${label} · ${badge}` : label) : undefined} aria-label={badge ? `${label} · ${badge}` : label}>
       <span className="nav-ic">{icon}{rail && badge ? <span className="rail-dot" aria-hidden /> : null}</span>
       <span className="label">{label}</span>
       {badge ? <span className="nav-badge">{badge > 99 ? "99+" : badge}</span> : null}
@@ -82,10 +97,14 @@ export function Sidebar() {
       </div>
       <div className="show-list">
         {showSubs && listed.map((s) => (
-          <button key={s.id} className={`show-item ${is({ kind: "show", id: s.id }) ? "on" : ""}`} onClick={() => go({ kind: "show", id: s.id })} title={showAliases?.[s.id]?.trim() || (rail ? showName(s.title) : s.title)}>
+          <button key={s.id} className={`show-item ${is({ kind: "show", id: s.id }) ? "on" : ""}${justSubscribedId === s.id ? " fresh" : ""}`} onClick={() => go({ kind: "show", id: s.id })} title={showAliases?.[s.id]?.trim() || (rail ? showName(s.title) : s.title)}>
             <span className="show-cover">{showIcon(s)}{rail && s.unplayed > 0 && <span className="rail-dot" />}</span>
             <SideName id={s.id} title={s.title} />
-            {s.unplayed > 0 && <span className="unplayed">{s.unplayed > 99 ? "99+" : s.unplayed}</span>}
+            {!rail && current?.showId === s.id && (playing || current) ? (
+              <LiveEqMeter episodeId={current.id} active={playing && !loadingSince} />
+            ) : (
+              s.unplayed > 0 && <span className="unplayed">{s.unplayed > 99 ? "99+" : s.unplayed}</span>
+            )}
           </button>
         ))}
         {showSubs && long && <button type="button" className="side-more" aria-expanded={subsAll} onClick={() => putLayout({ subsAll: !subsAll })}>{subsAll ? t("收起") : t("显示全部（{n}）", { n: shows.length })}</button>}
@@ -204,7 +223,14 @@ export function TopBar() {
     try {
       const r = await api.addSubscription(input);
       setQ(""); setOpen(false); setResults(null); setActiveIdx(-1);
-      if (r.show) { await reloadShows(); scheduleAutoSync(); notify(t("已订阅「{name}」", { name: r.show.title })); go({ kind: "show", id: r.show.id }); }
+      if (r.show) {
+        recordFeatureUsed("searchSubscribe");
+        await reloadShows();
+        scheduleAutoSync();
+        useStore.getState().markJustSubscribed(r.show.id);
+        notify(t("已订阅「{name}」", { name: r.show.title }));
+        go({ kind: "show", id: r.show.id });
+      }
       else if (r.episode) {
         if (r.episode.showId === "single") void useStore.getState().reloadSingles();
         else notify(t("已在订阅节目中找到这集"));
