@@ -2670,3 +2670,157 @@ details.vclip-sec[open] > summary.vclip-sec-head .vclip-adv-end > .small { visib
 .side-more { align-self: flex-start; margin: 2px 0 0 6px; padding: 4px 6px; border: 0; border-radius: 6px; background: none; font-size: 12px; color: var(--muted); cursor: pointer; }
 .side-more:hover { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
 @media (prefers-reduced-motion: reduce) { .side-fold-ic { transition: none; } }
+
+/* ===================== Responsive layout: narrow -> 4K / ultrawide =====================
+ * Three semantic width tiers replace scattered per-component max-widths:
+ * - gallery   (1920px): Home, Discover, Onboarding — fluid multi-column grids fill 1080p–2K edge-to-edge, center on 4K/ultrawide
+ * - dashboard (1480px): Stats — spacious analytics without over-stretching the year heatmap or narrative copy
+ * - reading   (1040px): Show, Channel, Recent, Downloads, Words, Settings — comfortable reading measure, centered
+ * `.page` always stays 100% wide so the scrollbar stays pinned to the right edge of the window. */
+:root {
+  --page-pad-x: clamp(20px, 2.5vw, 48px);
+  --w-gallery: 1920px;
+  --w-dashboard: 1480px;
+  --w-reading: 1040px;
+}
+
+.page {
+  padding: 12px var(--page-pad-x) 90px;
+}
+
+/* Top bar: search bar optically centered with draggable window space on both sides on wide screens. */
+.topbar {
+  padding-inline: var(--page-pad-x);
+}
+.topbar .search-wrap {
+  flex: 1 1 auto;
+  max-width: 780px;
+  margin-inline: auto;
+}
+.topbar > .spacer {
+  flex: 0 1 70px;
+}
+
+/* Gallery tier: Home & Discover */
+.page.home {
+  container: home / inline-size;
+}
+.page.discover {
+  container: discover / inline-size;
+}
+.page.home > :not(.modal-back),
+.page.discover > :not(.modal-back) {
+  max-width: var(--w-gallery);
+  margin-inline: auto;
+}
+.page.home .hero {
+  max-width: var(--w-gallery);
+}
+.page.home .hero-meta {
+  max-width: 760px;
+}
+.page.home .card-strip {
+  grid-auto-columns: clamp(210px, 16cqi, 260px);
+}
+.page.home .card-grid {
+  grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+}
+.page.home .home-main .ep-feed {
+  max-width: none;
+  margin-inline: 0;
+}
+@container home (min-width: 960px) {
+  .home-grid {
+    grid-template-columns: minmax(0, 1fr) clamp(300px, 24cqi, 400px);
+  }
+  .home-side {
+    position: sticky;
+    top: 0;
+    align-self: start;
+  }
+}
+@container home (min-width: 1400px) {
+  .page.home .hero {
+    padding: 20px 24px;
+  }
+  .page.home .card-grid {
+    grid-template-columns: repeat(auto-fill, minmax(252px, 1fr));
+    gap: 24px 20px;
+  }
+}
+
+.page.discover .home-show {
+  max-width: var(--w-gallery);
+}
+.page.discover .home-show-desc {
+  max-width: 660px;
+}
+.page.discover .tile-grid {
+  max-width: var(--w-gallery);
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 24px 18px;
+}
+@container discover (min-width: 1360px) {
+  .page.discover .tile-grid {
+    grid-template-columns: repeat(auto-fill, minmax(192px, 1fr));
+    gap: 26px 20px;
+  }
+}
+.onboarding {
+  max-width: var(--w-gallery);
+  margin-inline: auto;
+}
+.pick-grid,
+.ep-grid {
+  max-width: var(--w-gallery);
+}
+
+/* Dashboard tier: Stats */
+.page.stats {
+  max-width: none;
+  container: stats / inline-size;
+}
+.page.stats > :not(.modal-back) {
+  max-width: var(--w-dashboard);
+  margin-inline: auto;
+}
+.page.stats .stats-lede {
+  max-width: 44ch;
+}
+.page.stats .portrait-text {
+  max-width: 72ch;
+}
+@container stats (min-width: 1200px) {
+  .page.stats .stats-grid {
+    gap: 20px;
+  }
+  .page.stats .stat-tiles,
+  .page.stats .facts {
+    gap: 16px;
+  }
+}
+
+/* Reading tier: Show, Channel, Recent, Downloads, Words, Settings */
+.page.words-page {
+  max-width: none;
+}
+.page.reading > :not(.modal-back),
+.page.words-page > :not(.modal-back),
+.page.settings-page > :not(.modal-back) {
+  max-width: var(--w-reading);
+  margin-inline: auto;
+}
+.page.reading .page-head,
+.page.reading .show-head,
+.page.reading .ep-list,
+.page.reading .ep-feed,
+.page.reading .list-head,
+.page.reading .month-filter,
+.page.reading .deep-hint,
+.page.reading .continue-strip {
+  max-width: var(--w-reading);
+}
+.page.settings-page .settings {
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 36px;
+}
