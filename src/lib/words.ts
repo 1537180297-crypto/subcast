@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import { createEmptyCard, fsrs, Rating, State, type Card, type Grade } from "ts-fsrs";
 import { api } from "./api";
 import { t } from "./i18n";
+import { recordFeatureUsed } from "./launchTips";
 import { useStore } from "../store";
 
 export interface SavedCard { due: number; stability: number; difficulty: number; scheduled_days: number; learning_steps: number; reps: number; lapses: number; state: State; last_review?: number }
@@ -98,6 +99,7 @@ export const useWords = create<WordsState>((set, get) => ({
     if (get().words[w.id]) return;
     set((s) => ({ words: { ...s.words, [w.id]: { ...w, added: Date.now(), card: toSaved(createEmptyCard(new Date())) } } }));
     persist();
+    recordFeatureUsed("saveWord");
   },
   know(ids) {
     if (!ids.length) return;
