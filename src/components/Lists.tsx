@@ -391,7 +391,7 @@ export function LatestView() {
                   {t("隐藏已看")}
                 </button>
               )}
-              {(fresh.length > 9 || (eps?.length ?? 0) > 9) && <button className="link-btn" onClick={() => setAll(!all)}>{all ? t("收起") : t("查看全部")}</button>}
+              {(fresh.length > 12 || (eps?.length ?? 0) > 12) && <button className="link-btn" onClick={() => setAll(!all)}>{all ? t("收起") : t("查看全部")}</button>}
             </div>
           </div>
           {!shows.length && settingUp ? <SkeletonFeed /> : !shows.length ? <EmptyState art={<HeadphonesArt />} title={t("还没有订阅节目")} note={t("从精选里挑几档好节目，字幕会自动准备好")}><button className="btn primary" onClick={() => go({ kind: "discover" })}>{t("去发现节目")}</button></EmptyState>
@@ -400,7 +400,7 @@ export function LatestView() {
                 <EpisodeList episodes={allList.slice(0, limit)} showShow />
                 {allList.length > limit && <div className="center"><button className="btn" onClick={() => setLimit(limit + 40)}>{t("加载更多")}</button></div>}
               </>
-            : <div className="card-grid">{fresh.slice(0, 9).map((e) => <EpisodeCard key={e.id} ep={e} wide />)}</div>}
+            : <div className="card-grid">{fresh.slice(0, 12).map((e) => <EpisodeCard key={e.id} ep={e} wide />)}</div>}
         </section>
         <aside className="home-side">
           {recs.length > 0 && (
@@ -451,7 +451,7 @@ export function RecentView() {
   // "Play all" skips what's already finished.
   const playable = (saved ?? []).filter((e) => !isWatched(e, patches[e.id]));
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="page-head">
         <h1 className="page-title">{t("接下来听")}</h1>
         <div className="seg-control" role="tablist">
@@ -491,7 +491,7 @@ export function DownloadsView() {
     await clearDownloads();
   };
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="page-head">
         <h1 className="page-title">{t("已下载")}</h1>
         <div className="row-actions">
@@ -574,7 +574,7 @@ export function ShowView({ id }: { id: string }) {
   // "Play all" follows the list as filtered & sorted, skipping finished and unplayable episodes.
   const playable = (shown ?? []).filter((e) => (e.audioUrl || e.videoId) && !isWatched(e, patches[e.id]));
   if (!show) return (
-    <div className="page">
+    <div className="page reading">
       <EmptyState art={<HeadphonesArt />} title={t("还没有订阅节目")} note={t("新的内容到了，会出现在这里")}>
         <button className="btn primary" onClick={() => go({ kind: "latest" })}>{t("首页")}</button>
       </EmptyState>
@@ -625,7 +625,7 @@ export function ShowView({ id }: { id: string }) {
   const descText = showOrig || !descZh ? desc : descZh;
   const links = showLinks(show.feedUrl);
   return (
-    <div className="page" ref={pageRef}>
+    <div className="page reading" ref={pageRef}>
       <div className="show-head">
         {show.cover ? <img src={show.cover} alt="" /> : <div className="cover-fallback" />}
         <div className="show-info">
@@ -857,7 +857,7 @@ export function DiscoverView() {
       : <button className="tile-add" title={t("订阅")} onClick={(e) => { e.stopPropagation(); void add(p.input, pickName(p)); }} disabled={cardBusy}>{cardBusy ? <Loader2 size={16} className="spin" /> : <Plus size={18} />}</button>;
   };
   return (
-    <div className="page">
+    <div className="page discover">
       <h1 className="page-title">{t("发现")}</h1>
       <p className="muted page-sub">{t("精选海外与中文好节目，订阅后字幕和中文翻译开箱即用。想找别的节目，用上方搜索框。")}</p>
       {showBanner && home && !topics.length && <HomeShowBanner onHide={() => { void useStore.getState().saveSettings({ homeBannerHidden: true }); notify(t("好的，不再显示。可以在设置 › 通用里重新打开")); }} subscribed={subscribed(home)} busy={busyInputs.has(home.input)} onSubscribe={() => void add(home.input, pickName(home))} onOpen={() => go({ kind: "channel", input: home.input })} />}
@@ -910,7 +910,7 @@ export function ChannelView({ input }: { input: string }) {
   const links = showLinks(pick?.input ?? input);
   const desc = pick ? t(pick.intro) : (data?.show.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 300);
   return (
-    <div className="page">
+    <div className="page reading">
       <div className="show-head">
         {cover ? <img src={cover} alt="" /> : <div className="cover-fallback" />}
         <div className="show-info">
