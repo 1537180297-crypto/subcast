@@ -163,6 +163,11 @@ fn remove_show(state: State<'_, AppState>, id: String, keep_episode_id: Option<S
 }
 
 #[tauri::command(async)]
+fn remove_episode(state: State<'_, AppState>, id: String) -> Res<bool> {
+    db::delete_episode(&state.ctx.db.lock(), &id).map_err(e)
+}
+
+#[tauri::command(async)]
 fn set_progress(state: State<'_, AppState>, id: String, seconds: f64) -> Res<()> {
     db::set_progress(&state.ctx.db.lock(), &id, seconds).map_err(e)
 }
@@ -1298,7 +1303,7 @@ pub fn run() {
             }
         })
         .invoke_handler(guard::catch_sync(tauri::generate_handler![
-            add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show,
+            add_subscription, refresh_show, refresh_all, list_shows, list_episodes, recent_episodes, get_episode, remove_show, remove_episode,
             set_progress, set_watched, mark_show_watched, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job, asr_models,
             download_model, delete_model, get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, asr_elsewhere, log_listen, listening_stats, rescan_models, youtube_subscriptions, open_privacy_settings, export_opml, local_agents, probe_agent, agent_models, warm_agent, share_translation, ui_ready, ui_check, refresh_config, youtube_stream, prepare_youtube, youtube_sign_in, youtube_signed_in, youtube_sign_out, network_check, youtube_tracks, use_youtube_track, youtube_channel_feed, qiaomu_detail, preview_show, list_models, tts_speak, cached_show, save_image, learn_clip, save_text, export_anki, set_menu_labels,
             app_update_check, app_update_download, app_update_install,

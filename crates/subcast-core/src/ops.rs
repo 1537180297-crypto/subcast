@@ -94,10 +94,14 @@ fn store_count(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<usize> {
     let mut conn = ctx.db.lock();
     db::upsert_show(&conn, show)?;
     db::upsert_episodes(&mut conn, eps)?;
-    if show.kind == "qiaomu" {
-        return db::reconcile_upstream_episodes(&mut conn, &show.id, eps);
+    let mut reconciled = 0usize;
+    if show.kind != "single" {
+        reconciled += db::reconcile_single_episodes(&mut conn, eps)?;
     }
-    Ok(0)
+    if show.kind == "qiaomu" {
+        reconciled += db::reconcile_upstream_episodes(&mut conn, &show.id, eps)?;
+    }
+    Ok(reconciled)
 }
 
 pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
@@ -133,22 +137,74 @@ pub async fn fetch_any(ctx: &CoreCtx, feed_url: &str, kind: &str) -> Result<(Sho
     feeds::fetch_show(feed_url, kind).await
 }
 
+async fn youtube_info_with_fallback(ctx: &CoreCtx, video_id: &str, need_tracks: bool) -> Result<youtube::VideoInfo> {
+    let primary = youtube::video_info(video_id).await;
+    match primary {
+        Ok(info) if !need_tracks || !info.tracks.is_empty() => Ok(info),
+        Ok(info) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) {
+                        return Ok(yt_info);
+                    }
+                }
+            }
+            Ok(info)
+        }
+        Err(err) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    return Ok(yt_info);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn resolve_channel_feed_from_url(url: &str) -> Option<String> {
+    match feeds::resolve(url).await {
+        Ok(feeds::Source::Feed(feed)) => Some(feed),
+        _ => None,
+    }
+}
+
 pub async fn youtube_channel_feed(ctx: &CoreCtx, video_id: &str) -> Result<String> {
     let ep_id = short_hash(&format!("single:{video_id}"), 20);
-    if let Some(feed) = db::get_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed")? {
-        return Ok(feed);
+    let cached_author_url = {
+        let conn = ctx.db.lock();
+        if let Some(feed) = db::get_blob(&conn, &ep_id, "youtube-channel-feed")? {
+            return Ok(feed);
+        }
+        db::get_blob(&conn, &ep_id, "single-author-url")?
+    };
+    if let Some(url) = cached_author_url {
+        if let Some(feed) = resolve_channel_feed_from_url(&url).await {
+            let _ = db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed);
+            return Ok(feed);
+        }
     }
-    let info = tokio::time::timeout(std::time::Duration::from_secs(8), youtube::video_info(video_id))
+    let info = tokio::time::timeout(std::time::Duration::from_secs(15), youtube_info_with_fallback(ctx, video_id, false))
         .await
         .map_err(|_| anyhow!("没有在这个页面找到 YouTube 频道"))??;
-    let id = info.channel_id.ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?;
-    let feed = feeds::channel_feed(&id);
+    let feed = if let Some(id) = info.channel_id {
+        feeds::channel_feed(&id)
+    } else if let Some(url) = info.author_url {
+        resolve_channel_feed_from_url(&url)
+            .await
+            .ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?
+    } else {
+        return Err(anyhow!("没有在这个页面找到 YouTube 频道"));
+    };
     db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed)?;
     Ok(feed)
 }
 
 pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
-    let info = youtube::video_info(video_id).await?;
+    if let Some(existing) = db::find_subscribed_episode_by_video(&ctx.db.lock(), video_id)? {
+        return Ok(existing);
+    }
+    let info = youtube_info_with_fallback(ctx, video_id, false).await?;
     let ep = Episode {
         id: short_hash(&format!("single:{video_id}"), 20),
         show_id: "single".into(),
@@ -166,6 +222,12 @@ pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
     db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
     if let Some(id) = info.channel_id {
         let _ = db::set_blob(&conn, &ep.id, "youtube-channel-feed", &feeds::channel_feed(&id));
+    }
+    if !info.author.trim().is_empty() {
+        let _ = db::set_blob(&conn, &ep.id, "single-author", info.author.trim());
+    }
+    if let Some(author_url) = info.author_url.filter(|u| !u.trim().is_empty()) {
+        let _ = db::set_blob(&conn, &ep.id, "single-author-url", author_url.trim());
     }
     Ok(db::get_episode(&conn, &ep.id)?.unwrap_or(ep))
 }
@@ -193,9 +255,16 @@ pub async fn fetch_input(ctx: &CoreCtx, input: &str) -> Result<Fetched> {
         feeds::Source::YouTubeVideo(id) => return Ok(Fetched::Single(single_youtube(ctx, &id).await?)),
         feeds::Source::XiaoyuzhouEpisode(url) => {
             let mut ep = feeds::xiaoyuzhou_episode(&url).await?;
+            if let Some(existing) = db::find_subscribed_episode_by_guid(&ctx.db.lock(), &ep.guid)? {
+                return Ok(Fetched::Single(existing));
+            }
             ep.id = short_hash(&format!("single:{}", ep.guid), 20);
+            let author = ep.show_title.clone();
             let mut conn = ctx.db.lock();
             db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
+            if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+                let _ = db::set_blob(&conn, &ep.id, "single-author", a.trim());
+            }
             let ep = db::get_episode(&conn, &ep.id)?.unwrap_or(ep);
             return Ok(Fetched::Single(ep));
         }
@@ -481,7 +550,7 @@ pub async fn youtube_transcript(
 pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<TrackChoice>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let Some(vid) = &ep.video_id else { return Ok(vec![]) };
-    let info = youtube::video_info(vid).await?;
+    let info = youtube_info_with_fallback(ctx, vid, true).await?;
     let mut out: Vec<TrackChoice> = Vec::new();
     for t in info.tracks.iter().filter(|t| !t.auto).chain(info.tracks.iter().filter(|t| t.auto)) {
         if !out.iter().any(|c| c.language == t.language) {
@@ -494,7 +563,7 @@ pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Track
 pub async fn use_youtube_track(ctx: &CoreCtx, episode_id: &str, language: &str, auto: bool) -> Result<Transcript> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let vid = ep.video_id.clone().ok_or_else(|| anyhow!("不是视频节目"))?;
-    let info = youtube::video_info(&vid).await?;
+    let info = youtube_info_with_fallback(ctx, &vid, true).await?;
     let track = info
         .tracks
         .iter()
@@ -512,7 +581,7 @@ pub async fn use_youtube_track(ctx: &CoreCtx, episode_id: &str, language: &str, 
 pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let t = if let Some(vid) = &ep.video_id {
-        let info = youtube::video_info(vid).await?;
+        let info = youtube_info_with_fallback(ctx, vid, true).await?;
         let hint = youtube::script_hint(&info.title).or_else(|| youtube::script_hint(&ep.title));
         match youtube::choose(&info.tracks, info.original_language.as_deref(), hint) {
             Some(track) => {

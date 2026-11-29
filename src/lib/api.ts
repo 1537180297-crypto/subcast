@@ -145,6 +145,7 @@ export const api = {
   recentEpisodes: () => invoke<Episode[]>("recent_episodes"),
   getEpisode: (id: string) => invoke<Episode | null>("get_episode", { id }),
   removeShow: (id: string, keepEpisodeId?: string) => invoke<void>("remove_show", { id, keepEpisodeId }),
+  removeEpisode: (id: string) => invoke<boolean>("remove_episode", { id }),
   setProgress: (id: string, seconds: number) => invoke<void>("set_progress", { id, seconds }),
   setWatched: (id: string, watched: "done" | "unseen" | null) => invoke<void>("set_watched", { id, watched }),
   markShowWatched: (showId: string) => invoke<number>("mark_show_watched", { showId }),

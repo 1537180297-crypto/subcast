@@ -97,7 +97,7 @@ function ProgressRing({ pct }: { pct: number }) {
 }
 
 // Memoised, and watching only whether this row is the one playing and its own watch patch: a show page can list hundreds.
-const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: Episode; showShow: boolean; hit?: ShowHit; query?: string }) {
+const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query, onRemove }: { ep: Episode; showShow: boolean; hit?: ShowHit; query?: string; onRemove?: (ep: Episode) => void }) {
   const openEpisode = useStore((s) => s.openEpisode);
   const open = () => (hit?.time != null ? openAt(ep, hit.time) : openEpisode(ep));
   const isPlaying = useStore((s) => s.current?.id === ep.id);
@@ -145,7 +145,7 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: 
                 : t("看到 {at}", { at: clockShort(progress) })}
             </span>
           )}
-          {showShow && ep.showId !== "single" && <ShowName title={ep.showTitle} showId={ep.showId} />}
+          {showShow && ep.showTitle && (ep.showId !== "single" ? <ShowName title={ep.showTitle} showId={ep.showId} /> : <span>{ep.showTitle}</span>)}
           <span>{date(ep.published)}</span>
           {ep.duration ? <span>{duration(ep.duration)}</span> : null}
         </p>
@@ -176,6 +176,17 @@ const EpisodeRow = memo(function EpisodeRow({ ep, showShow, hit, query }: { ep: 
       >
         {status === "watched" ? <RotateCcw size={14} /> : <Check size={15} />}
       </button>
+      {onRemove && (
+        <button
+          type="button"
+          className="icon-btn sm row-watch-btn"
+          title={t("移出我的单集")}
+          aria-label={t("移出我的单集")}
+          onClick={(e) => { e.stopPropagation(); onRemove(ep); }}
+        >
+          <Trash2 size={14} />
+        </button>
+      )}
     </div>
   );
 });
@@ -194,10 +205,10 @@ function groupLabel(ms?: number | null): string {
 
 const clockShort = (s: number) => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = Math.floor(s % 60); return h ? `${h}:${String(m).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; };
 
-function EpisodeList({ episodes, showShow, grouped = true }: { episodes: Episode[] | null; showShow: boolean; grouped?: boolean }) {
+function EpisodeList({ episodes, showShow, grouped = true, onRemove }: { episodes: Episode[] | null; showShow: boolean; grouped?: boolean; onRemove?: (ep: Episode) => void }) {
   if (episodes == null) return <SkeletonFeed />;
   if (!episodes.length) return <EmptyState art={<FlatLineArt />} title={t("这里还没有内容")} note={t("新的内容到了，会出现在这里")}><NightNote /></EmptyState>;
-  if (!grouped) return <div className="ep-feed">{episodes.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} />)}</div>;
+  if (!grouped) return <div className="ep-feed">{episodes.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} onRemove={onRemove} />)}</div>;
   const groups: { label: string; items: Episode[] }[] = [];
   for (const e of episodes) {
     const label = groupLabel(e.published);
@@ -209,7 +220,7 @@ function EpisodeList({ episodes, showShow, grouped = true }: { episodes: Episode
       {groups.map((g) => (
         <section key={g.label} className="ep-group">
           <h3 className="ep-group-h">{g.label}</h3>
-          {g.items.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} />)}
+          {g.items.map((e) => <EpisodeRow key={e.id} ep={e} showShow={showShow} onRemove={onRemove} />)}
         </section>
       ))}
     </div>
@@ -501,6 +512,78 @@ export function DownloadsView() {
       </div>
       <p className="muted page-sub">{n ? t("{n} 集 · 占用 {size} · 没有网络也能听", { n, size: bytes(total) }) : t("在单集页点下载按钮，就能离线收听")}</p>
       {!ids.length ? <EmptyState art={<TrayArt />} title={t("还没有下载")} note={t("喜欢的单集存到本机，出门没网也能接着听")} /> : <EpisodeList episodes={eps} showShow grouped={false} />}
+    </div>
+  );
+}
+
+export function SinglesView() {
+  const { set, shows, singleCount, reloadSingles, notify } = useStore(useShallow((s) => ({
+    set: s.set,
+    shows: s.shows,
+    singleCount: s.singleCount,
+    reloadSingles: s.reloadSingles,
+    notify: s.notify,
+  })));
+  const [eps, setEps] = useState<Episode[] | null>(() => getShowEpisodes("single"));
+  const [query, setQuery] = useState("");
+  const pageRef = useScrollRestore("singles", eps != null);
+  useEffect(() => {
+    let live = true;
+    api.listEpisodes("single", 300).then((list) => {
+      if (!live) return;
+      setShowEpisodes("single", list);
+      setEps(list);
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [shows, singleCount]);
+  const q = query.trim().toLowerCase();
+  const shown = useMemo(() => {
+    if (!eps) return null;
+    if (!q) return eps;
+    return eps.filter((e) => e.title.toLowerCase().includes(q) || (e.showTitle ?? "").toLowerCase().includes(q));
+  }, [eps, q]);
+  const remove = async (ep: Episode) => {
+    if (!(await ask({
+      title: t("从我的单集移除「{title}」？", { title: ep.title }),
+      message: t("将移除这条单集及其字幕和 AI 笔记，收听统计仍会保留。"),
+      ok: t("移出"),
+      danger: true,
+    }))) return;
+    try {
+      await api.removeEpisode(ep.id);
+      invalidateEpisodes("single");
+      const next = (eps ?? []).filter((x) => x.id !== ep.id);
+      setShowEpisodes("single", next);
+      setEps(next);
+      await reloadSingles();
+      notify(t("已从我的单集移除"));
+    } catch (err) {
+      notify(errorText(err));
+    }
+  };
+  return (
+    <div className="page reading" ref={pageRef}>
+      <div className="page-head">
+        <h1 className="page-title">{t("我的单集")}</h1>
+        <div className="row-actions">
+          <button className="btn primary sm" onClick={() => set({ addOpen: true, addTab: "link" })}><Plus size={13} /> {t("添加链接")}</button>
+        </div>
+      </div>
+      <p className="muted page-sub">{eps?.length ? t("{n} 集 · 粘贴链接打开的单个视频与播客", { n: eps.length }) : t("粘贴单集链接后，都会集中收在这里")}</p>
+      {(eps?.length ?? 0) > 5 && (
+        <div className="show-search-row">
+          <div className="show-search-box">
+            <Search size={14} />
+            <input value={query} spellCheck={false} placeholder={t("搜索单集标题或频道")} aria-label={t("搜索单集标题或频道")} onChange={(e) => setQuery(e.target.value)} />
+            {query && <button type="button" className="icon-btn sm" title={t("清除")} aria-label={t("清除")} onClick={() => setQuery("")}><X size={13} /></button>}
+          </div>
+        </div>
+      )}
+      {eps && !eps.length
+        ? <EmptyState art={<TrayArt />} title={t("还没有单集")} note={t("粘贴任意 YouTube 视频或小宇宙单集链接，不用订阅整个频道也能直接收听和看字幕")}><button className="btn primary" onClick={() => set({ addOpen: true, addTab: "link" })}>{t("添加链接")}</button></EmptyState>
+        : shown && !shown.length
+          ? <EmptyState art={<FlatLineArt />} title={t("没有找到「{q}」", { q: query.trim() })} note={t("试试换个关键词")} />
+          : <EpisodeList episodes={shown} showShow grouped={false} onRemove={(ep) => void remove(ep)} />}
     </div>
   );
 }

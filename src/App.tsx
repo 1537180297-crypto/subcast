@@ -20,7 +20,7 @@ import { startJobListeners, useJobs } from "./lib/jobs";
 import { useStore } from "./store";
 import { MiniPlayer, Sidebar, Toast, TopBar } from "./components/Chrome";
 import { ManageSubs } from "./components/ManageSubs";
-import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, ChannelView, firstRunSetup } from "./components/Lists";
+import { DiscoverView, DownloadsView, LatestView, RecentView, ShowView, SinglesView, ChannelView, firstRunSetup } from "./components/Lists";
 import { startOffline } from "./lib/offline";
 import { loadFavorites } from "./lib/library";
 import { startUpdateChecks } from "./lib/updater";
@@ -171,6 +171,7 @@ const Main = memo(function Main({ view }: { view: View; lang: string }) {
       {view.kind !== "episode" && <TopBar />}
       {view.kind === "latest" && <LatestView />}
       {view.kind === "recent" && <RecentView />}
+      {view.kind === "singles" && <SinglesView />}
       {view.kind === "stats" && <Suspense fallback={null}><StatsView /></Suspense>}
       {view.kind === "discover" && <DiscoverView />}
       {view.kind === "downloads" && <DownloadsView />}

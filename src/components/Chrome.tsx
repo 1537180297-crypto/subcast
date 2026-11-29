@@ -21,7 +21,7 @@ import { LoadingIcon, pressPlay } from "./Players";
 import { useVideoDock } from "./VideoDock";
 
 export function Sidebar() {
-  const { shows, view, go, set, showAliases } = useStore(useShallow((s) => ({ shows: s.shows, view: s.view, go: s.go, set: s.set, showAliases: s.settings.showAliases })));
+  const { shows, singleCount, view, go, set, showAliases } = useStore(useShallow((s) => ({ shows: s.shows, singleCount: s.singleCount, view: s.view, go: s.go, set: s.set, showAliases: s.settings.showAliases })));
   useLang((s) => s.lang);
   // Eggs: five quick clicks on the logo make it dance; the Konami code switches the seek bar to tape.
   const [dance, setDance] = useState(false);
@@ -68,6 +68,7 @@ export function Sidebar() {
         {nav({ kind: "latest" }, <Inbox size={16} />, t("首页"))}
         {nav({ kind: "discover" }, <Compass size={16} />, t("发现"))}
         {nav({ kind: "stats" }, <ChartColumn size={16} />, t("收听统计"))}
+        {(singleCount > 0 || view.kind === "singles") && nav({ kind: "singles" }, <Link2 size={16} />, t("我的单集"))}
         {(hasDownloads || view.kind === "downloads") && nav({ kind: "downloads" }, <Download size={16} />, t("已下载"))}
         {(wordsNav || view.kind === "words") && nav({ kind: "words" }, <BookMarked size={16} />, t("生词本"), due)}
       </nav>
@@ -204,7 +205,11 @@ export function TopBar() {
       const r = await api.addSubscription(input);
       setQ(""); setOpen(false); setResults(null); setActiveIdx(-1);
       if (r.show) { await reloadShows(); scheduleAutoSync(); notify(t("已订阅「{name}」", { name: r.show.title })); go({ kind: "show", id: r.show.id }); }
-      else if (r.episode) openEpisode(r.episode);
+      else if (r.episode) {
+        if (r.episode.showId === "single") void useStore.getState().reloadSingles();
+        else notify(t("已在订阅节目中找到这集"));
+        openEpisode(r.episode);
+      }
     } catch (e) { notify(errorText(e)); } finally { setAdding(null); }
   };
   const openShow = (input: string) => {
