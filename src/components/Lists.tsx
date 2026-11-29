@@ -582,12 +582,15 @@ export function ShowView({ id }: { id: string }) {
   );
   const refresh = async () => {
     setBusy(true);
+    const prevIds = new Set((eps ?? []).map((e) => e.id));
     try {
       await api.refreshShow(id);
       const list = await api.listEpisodes(id);
       setShowEpisodes(id, list);
       setEps(list);
       await reloadShows();
+      const added = list.filter((e) => !prevIds.has(e.id)).length;
+      notify(added > 0 ? t("更新了 {n} 期新节目", { n: added }) : t("已是最新"));
     } catch (e) { notify(errorText(e)); } finally { setBusy(false); }
   };
   const markAll = async () => {

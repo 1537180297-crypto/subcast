@@ -103,6 +103,131 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
     Ok(())
 }
 
+struct UpstreamRow {
+    id: String,
+    title: String,
+    published: Option<i64>,
+    progress: f64,
+    watched_override: Option<String>,
+    audio_url: Option<String>,
+    duration: Option<f64>,
+    video_id: Option<String>,
+    cover: Option<String>,
+    notes: Option<String>,
+}
+
+/// Migrates user state from temporary `upstream:*` episodes to canonical curated episodes once the static site catches up.
+pub fn reconcile_upstream_episodes(conn: &mut Connection, show_id: &str, fresh: &[Episode]) -> Result<usize> {
+    let canonical: Vec<&Episode> = fresh.iter().filter(|e| !e.guid.starts_with("upstream:")).collect();
+    if canonical.is_empty() {
+        return Ok(0);
+    }
+    let upstream_rows: Vec<UpstreamRow> = {
+        let mut st = conn.prepare(
+            "SELECT id, title, published, progress, watched_override, audio_url, duration, video_id, cover, notes
+             FROM episodes WHERE show_id = ?1 AND guid LIKE 'upstream:%'",
+        )?;
+        let rows = st.query_map([show_id], |r| {
+            Ok(UpstreamRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                published: r.get(2)?,
+                progress: r.get(3)?,
+                watched_override: r.get(4)?,
+                audio_url: r.get(5)?,
+                duration: r.get(6)?,
+                video_id: r.get(7)?,
+                cover: r.get(8)?,
+                notes: r.get(9)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if upstream_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut pairs: Vec<(UpstreamRow, &Episode)> = Vec::new();
+    for old in upstream_rows {
+        if let Some(&new_ep) = canonical
+            .iter()
+            .find(|new_ep| old.id != new_ep.id && crate::qiaomu::same_episode(&old.title, old.published, &new_ep.title, new_ep.published))
+        {
+            pairs.push((old, new_ep));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.transaction()?;
+    let mut remapped: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (old, new_ep) in &pairs {
+        tx.execute(
+            "UPDATE episodes SET
+                progress = MAX(progress, ?2),
+                watched_override = COALESCE(watched_override, ?3),
+                audio_url = COALESCE(audio_url, ?4),
+                duration = COALESCE(duration, ?5),
+                video_id = COALESCE(video_id, ?6),
+                cover = COALESCE(cover, ?7),
+                notes = COALESCE(notes, ?8)
+             WHERE id = ?1",
+            params![
+                new_ep.id,
+                old.progress,
+                old.watched_override,
+                old.audio_url,
+                old.duration,
+                old.video_id,
+                old.cover,
+                old.notes,
+            ],
+        )?;
+        tx.execute("UPDATE OR IGNORE transcripts SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute("DELETE FROM transcripts WHERE episode_id = ?1", [&old.id])?;
+        tx.execute("DELETE FROM blobs WHERE episode_id IN (?1, ?2) AND kind = 'rss-rewrite-id'", params![new_ep.id, old.id])?;
+        tx.execute("UPDATE OR IGNORE blobs SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute("DELETE FROM blobs WHERE episode_id = ?1", [&old.id])?;
+        tx.execute("UPDATE OR IGNORE listens SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute("DELETE FROM listens WHERE episode_id = ?1", [&old.id])?;
+        tx.execute("UPDATE OR IGNORE sync_episodes SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute("DELETE FROM sync_episodes WHERE episode_id = ?1", [&old.id])?;
+        tx.execute("UPDATE OR IGNORE sync_blobs SET episode_id = ?1 WHERE episode_id = ?2", params![new_ep.id, old.id])?;
+        tx.execute("DELETE FROM sync_blobs WHERE episode_id = ?1", [&old.id])?;
+        tx.execute("DELETE FROM episodes WHERE id = ?1", [&old.id])?;
+        remapped.push((old.id.clone(), new_ep.id.clone()));
+    }
+
+    if let Some(raw) = get_blob(&tx, "_app", "favorites")? {
+        if let Ok(mut items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            let mut changed = false;
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::with_capacity(items.len());
+            for mut item in items.drain(..) {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some((_, new_id)) = remapped.iter().find(|(old_id, _)| old_id == &id) {
+                        item["id"] = serde_json::Value::String(new_id.clone());
+                        changed = true;
+                    }
+                    let final_id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if !seen.insert(final_id) {
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push(item);
+            }
+            if changed {
+                set_blob(&tx, "_app", "favorites", &serde_json::to_string(&out)?)?;
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(remapped.len())
+}
+
 fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
     Ok(Show {
         id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, author: r.get(3)?, cover: r.get(4)?, feed_url: r.get(5)?,
@@ -723,5 +848,104 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_upstream_migrates_state_and_removes_duplicate() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let show = Show {
+            id: "sh".into(),
+            kind: "qiaomu".into(),
+            title: "知行小酒馆".into(),
+            feed_url: "https://zhixing.qiaomu.ai/".into(),
+            ..Default::default()
+        };
+        upsert_show(&conn, &show).unwrap();
+
+        let old_ep = Episode {
+            id: "ep_up".into(),
+            show_id: "sh".into(),
+            guid: "upstream:xyz-260".into(),
+            title: "E260 对话美术史家巫鸿：我们以为熟悉的世界，还有多少没被看见？".into(),
+            published: Some(1_795_800_000_000),
+            duration: Some(3600.0),
+            audio_url: Some("https://cdn.example/260.mp3".into()),
+            ..Default::default()
+        };
+        let unmatched_ep = Episode {
+            id: "ep_up_261".into(),
+            show_id: "sh".into(),
+            guid: "upstream:xyz-261".into(),
+            title: "E261 尚未出精读的新节目".into(),
+            published: Some(1_795_900_000_000),
+            audio_url: Some("https://cdn.example/261.mp3".into()),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, &[old_ep.clone(), unmatched_ep.clone()]).unwrap();
+        set_progress(&conn, "ep_up", 420.0).unwrap();
+        save_transcript(
+            &conn,
+            &Transcript {
+                episode_id: "ep_up".into(),
+                source: "asr".into(),
+                language: "zh".into(),
+                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into() }],
+            },
+        )
+        .unwrap();
+        set_blob(&conn, "ep_up", "summary", "AI summary").unwrap();
+        set_blob(&conn, "ep_up", "rss-rewrite-id", "entry-260").unwrap();
+        conn.execute(
+            "INSERT INTO listens(day, hour, episode_id, show_id, seconds) VALUES('2026-11-28', 10, 'ep_up', 'sh', 120.0)",
+            [],
+        )
+        .unwrap();
+        set_blob(
+            &conn,
+            "_app",
+            "favorites",
+            r#"[{"id":"ep_up","at":123},{"id":"other","at":456}]"#,
+        )
+        .unwrap();
+
+        let new_ep = Episode {
+            id: "ep_static".into(),
+            show_id: "sh".into(),
+            guid: "e260-wuhong".into(),
+            title: "对话美术史家巫鸿：我们以为熟悉的世界，还有多少没被看见？".into(),
+            published: Some(1_795_800_000_000),
+            deep: true,
+            transcript_type: Some("qiaomu".into()),
+            link: Some("https://zhixing.qiaomu.ai/ep/e260-wuhong/".into()),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, std::slice::from_ref(&new_ep)).unwrap();
+        let count = reconcile_upstream_episodes(&mut conn, "sh", std::slice::from_ref(&new_ep)).unwrap();
+        assert_eq!(count, 1);
+
+        assert!(get_episode(&conn, "ep_up").unwrap().is_none());
+        assert!(get_episode(&conn, "ep_up_261").unwrap().is_some());
+
+        let migrated = get_episode(&conn, "ep_static").unwrap().unwrap();
+        assert_eq!(migrated.progress, 420.0);
+        assert_eq!(migrated.audio_url.as_deref(), Some("https://cdn.example/260.mp3"));
+        assert_eq!(migrated.duration, Some(3600.0));
+        assert!(migrated.deep);
+        assert!(get_transcript(&conn, "ep_static").unwrap().is_some());
+        assert_eq!(get_blob(&conn, "ep_static", "summary").unwrap().as_deref(), Some("AI summary"));
+        assert_eq!(get_blob(&conn, "ep_static", "rss-rewrite-id").unwrap(), None);
+
+        let listen_ep: String = conn
+            .query_row("SELECT episode_id FROM listens WHERE day='2026-11-28' AND hour=10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(listen_ep, "ep_static");
+
+        let sync_ep_progress: f64 = conn
+            .query_row("SELECT progress FROM sync_episodes WHERE episode_id='ep_static'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_ep_progress, 420.0);
+
+        let favs = get_blob(&conn, "_app", "favorites").unwrap().unwrap();
+        assert!(favs.contains("ep_static") && !favs.contains("ep_up"), "{favs}");
     }
 }

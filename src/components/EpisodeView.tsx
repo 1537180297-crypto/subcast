@@ -590,6 +590,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
                   </button>
                 )}
                 {watched && <span className="ep-watched-tag"><Check size={11} strokeWidth={2.5} /> {t("已看")}</span>}
+                {epShow?.kind === "qiaomu" && !hasDeep && (
+                  <span className="ep-deep-pending" title={t("已同步官方最新音频，乔木精读上线后会自动补齐")}>
+                    <BookOpen size={11} /> {t("精读生成中")}
+                  </span>
+                )}
               </p>
               <h1>{titleZh ?? ep.title}</h1>
               {titleZh && titleZh !== ep.title && <p className="orig-line clamp1">{ep.title}</p>}
