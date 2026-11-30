@@ -631,12 +631,16 @@ export function ShowView({ id }: { id: string }) {
   const names = useShowName(show?.title ?? "", id);
   const desc = (show?.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 1500);
   const descZh = useZh(desc);
+  const prevIdRef = useRef(id);
   useEffect(() => {
     let live = true;
-    setEps(getShowEpisodes(id));
+    if (prevIdRef.current !== id) {
+      prevIdRef.current = id;
+      setEps(getShowEpisodes(id));
+    }
     api.listEpisodes(id).then((list) => { if (live) { setShowEpisodes(id, list); setEps(list); } });
     return () => { live = false; };
-  }, [id]);
+  }, [id, show?.updatedAt]);
   // Search inside this show: titles (with their Chinese), show notes and subtitles, done by the backend.
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ShowHit[] | null>(null);

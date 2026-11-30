@@ -285,16 +285,38 @@ pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
     Err(playability_err.unwrap_or(last_err))
 }
 
+fn is_zh_hans(lang: &str) -> bool {
+    matches!(lang.to_ascii_lowercase().replace('_', "-").as_str(), "zh-hans" | "zh-cn" | "zh-sg" | "zh")
+}
+
+fn is_zh_hant(lang: &str) -> bool {
+    matches!(lang.to_ascii_lowercase().replace('_', "-").as_str(), "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo")
+}
+
+fn matches_zh_pref(lang: &str, preferred_zh: &str) -> bool {
+    if preferred_zh == "zh-TW" {
+        is_zh_hant(lang)
+    } else {
+        is_zh_hans(lang)
+    }
+}
+
 /// The track to show: a human-made one in the spoken language, else the auto track in that language.
 /// Videos with dubbed audio carry one auto track per dub, so the spoken language comes from the audio track
 /// YouTube marks "original"; with a single auto track, that track's language is the spoken one.
 /// With no audio-track or single-auto-track evidence, the spoken language is guessed from `hint` (the title's
 /// script, see `script_hint`): a Chinese show that also uploads English subtitles must not open in English.
-pub fn choose<'a>(tracks: &'a [Track], original: Option<&str>, hint: Option<&str>) -> Option<&'a Track> {
+pub fn choose<'a>(tracks: &'a [Track], original: Option<&str>, hint: Option<&str>, preferred_zh: &str) -> Option<&'a Track> {
     let autos: Vec<&Track> = tracks.iter().filter(|t| t.auto).collect();
     let spoken = original.map(base).or_else(|| (autos.len() == 1).then(|| base(&autos[0].language))).or_else(|| hint.map(base));
     if let Some(sp) = &spoken {
+        if sp == "zh" {
+            if let Some(t) = tracks.iter().find(|t| !t.auto && matches_zh_pref(&t.language, preferred_zh)) { return Some(t); }
+        }
         if let Some(t) = tracks.iter().find(|t| !t.auto && &base(&t.language) == sp) { return Some(t); }
+        if sp == "zh" {
+            if let Some(t) = autos.iter().find(|t| matches_zh_pref(&t.language, preferred_zh)) { return Some(t); }
+        }
         if let Some(t) = autos.iter().find(|t| &base(&t.language) == sp) { return Some(t); }
     }
     tracks.iter().find(|t| !t.auto && base(&t.language) == "en")
@@ -313,12 +335,17 @@ pub fn script_hint(title: &str) -> Option<&'static str> {
     else { None }
 }
 
-/// The publisher's own Simplified Chinese subtitles, when the video is in another language and has them:
-/// better than machine translation, so they become the Chinese line of the bilingual view.
-pub fn official_chinese<'a>(tracks: &'a [Track], spoken: &str) -> Option<&'a Track> {
+/// The publisher's own Chinese subtitles matching `preferred_zh` ("zh-CN" or "zh-TW"), when the video is in
+/// another language and has them: better than machine translation, so they become the Chinese line of the
+/// bilingual view. Never cross-matches Simplified and Traditional tracks.
+pub fn official_chinese<'a>(tracks: &'a [Track], spoken: &str, preferred_zh: &str) -> Option<&'a Track> {
     if base(spoken) == "zh" { return None; }
     let zh: Vec<&Track> = tracks.iter().filter(|t| !t.auto && base(&t.language) == "zh").collect();
-    zh.iter().find(|t| matches!(t.language.as_str(), "zh-Hans" | "zh-CN" | "zh-SG" | "zh")).or(zh.first()).copied()
+    if preferred_zh == "zh-TW" {
+        zh.into_iter().find(|t| is_zh_hant(&t.language))
+    } else {
+        zh.into_iter().find(|t| is_zh_hans(&t.language))
+    }
 }
 
 /// Puts each line of another track under the original segment its midpoint falls in. None for segments
@@ -363,11 +390,11 @@ mod tests {
     #[test]
     fn dubbed_video_picks_original() {
         let tracks = vec![t("ar", true), t("en", true), t("en-US", false), t("de", true)];
-        assert_eq!(choose(&tracks, Some("en"), None).unwrap().language, "en-US");
-        assert_eq!(choose(&tracks, None, None).unwrap().language, "en-US");
+        assert_eq!(choose(&tracks, Some("en"), None, "zh-CN").unwrap().language, "en-US");
+        assert_eq!(choose(&tracks, None, None, "zh-CN").unwrap().language, "en-US");
         let only_auto = vec![t("ar", true), t("en", true)];
-        assert_eq!(choose(&only_auto, None, None).unwrap().language, "en");
-        assert_eq!(choose(&[t("ja", true)], None, None).unwrap().language, "ja");
+        assert_eq!(choose(&only_auto, None, None, "zh-CN").unwrap().language, "en");
+        assert_eq!(choose(&[t("ja", true)], None, None, "zh-CN").unwrap().language, "ja");
     }
     #[test]
     fn chinese_show_with_english_subtitles_opens_in_chinese() {
@@ -375,15 +402,24 @@ mod tests {
         let tracks = vec![t("en", false), t("zh-Hans", false), t("zh-Hans", true), t("en", true)];
         let hint = script_hint("#010 黄仁勋辞职，Fable 杀死比赛，语言即世界");
         assert_eq!(hint, Some("zh"));
-        assert_eq!(choose(&tracks, None, hint).unwrap().language, "zh-Hans");
-        assert!(official_chinese(&tracks, "zh-Hans").is_none());
+        assert_eq!(choose(&tracks, None, hint, "zh-CN").unwrap().language, "zh-Hans");
+        assert!(official_chinese(&tracks, "zh-Hans", "zh-CN").is_none());
         assert_eq!(script_hint("Recursive self-improvement has started"), None);
         assert_eq!(script_hint("ChatGPTの使い方"), Some("ja"));
+
+        let both_zh = vec![t("zh-Hant", false), t("zh-Hans", false), t("en", false)];
+        assert_eq!(choose(&both_zh, Some("zh"), hint, "zh-CN").unwrap().language, "zh-Hans");
+        assert_eq!(choose(&both_zh, Some("zh"), hint, "zh-TW").unwrap().language, "zh-Hant");
     }
     #[test]
     fn english_video_takes_the_publishers_chinese() {
         let tracks = vec![t("en", false), t("zh-TW", false), t("zh-Hans", false), t("en", true)];
-        assert_eq!(official_chinese(&tracks, "en").unwrap().language, "zh-Hans");
+        assert_eq!(official_chinese(&tracks, "en", "zh-CN").unwrap().language, "zh-Hans");
+        assert_eq!(official_chinese(&tracks, "en", "zh-TW").unwrap().language, "zh-TW");
+        // Traditional-only Chinese track on an English video must NOT be used for Simplified Chinese.
+        let tw_only = vec![t("en", false), t("zh-TW", false), t("zh-Hant", false)];
+        assert!(official_chinese(&tw_only, "en", "zh-CN").is_none());
+        assert_eq!(official_chinese(&tw_only, "en", "zh-TW").unwrap().language, "zh-TW");
         let seg = |s: f64, e: f64, x: &str| Segment { start: s, end: e, text: x.into() };
         let orig = vec![seg(0.0, 4.0, "Hello there."), seg(4.0, 9.0, "How are you?"), seg(9.0, 12.0, "Fine.")];
         let zh = vec![seg(0.2, 2.0, "你好"), seg(2.0, 3.8, "呀。"), seg(4.5, 8.0, "你好吗？")];
