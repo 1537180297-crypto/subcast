@@ -10,6 +10,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { WORD_RE, isNew, loadDict, looksEnglish, lookup, tagLabel, useDict, type Entry } from "../lib/dict";
 import { clipKey, playClip, prefetchClip, prepareClip, speak, stopClip, toggleClip, useClipState } from "../lib/clip";
+import { flyWordToNav } from "../lib/motion";
 import { Rating, intervals, isMastered, own, remindReview, reviewQueue, toCsv, useDueCount, useWords, type Grade, type Word } from "../lib/words";
 import { llmReady, useJobs } from "../lib/jobs";
 import { providerFor, seekSoon, useStore } from "../store";
@@ -200,11 +201,13 @@ export function WordCard({ target, ep, onClose, className }: { target: CardTarge
   }, [aiOn, target.token, target.seg.text, ctxTry]);
 
   const add = () => {
+    const alreadySaved = !!own(useWords.getState().words, id);
     useWords.getState().add({
       id, word: target.token, ipa: entry?.ipa ?? "", meaning: entry?.meaning ?? ctx ?? "", ctx: ctx ?? undefined,
       tag: entry ? tagLabel(entry.tags) : "", sentence: target.seg.text, sentenceZh: target.zh ?? undefined,
       episodeId: ep.id, episodeTitle: ep.title, showTitle: ep.showTitle, start: target.seg.start, end: target.seg.end,
     });
+    if (!alreadySaved) flyWordToNav(target.el, target.token);
     useStore.getState().notify(t("已加入生词本：{word}", { word: entry?.lemma ?? target.token }));
     // The sentence's own audio, cut now, so review plays it at once.
     prefetchClip(ep.id, target.seg.start, target.seg.end);
