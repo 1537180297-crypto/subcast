@@ -2,6 +2,26 @@ import { api, type CloudAsr, type Provider, type TtsRequest } from "./api";
 import { t, tk, type LangSetting } from "./i18n";
 
 export type TtsProtocol = TtsRequest["protocol"];
+export type ThemeSetting = "auto" | "light" | "dark";
+export type SubtitleOrder = "zh-first" | "orig-first";
+export type LaunchTipFeature = "searchSubscribe" | "bilingualSub" | "aiQa" | "saveWord" | "exportClip";
+export interface LaunchTipsState {
+  index: number;
+  used: LaunchTipFeature[];
+  dismissed: number;
+  lastIntroDay?: string;
+}
+export interface SyncSettings {
+  icloudEnabled: boolean;
+  icloudDir: string;
+  webdavEnabled: boolean;
+  webdavUrl: string;
+  webdavPath: string;
+  webdavUsername: string;
+  autoSync: boolean;
+  syncProgress: boolean;
+  syncContent: boolean;
+}
 export interface TtsVoice { id: string; name: string }
 export interface TtsService {
   id: string;
@@ -43,6 +63,8 @@ export interface Settings {
   ytCookiesBrowser?: string;
   /** Shortcuts the listener changed (Settings › 快捷键); the rest use the defaults in lib/shortcuts.ts. */
   /** Reading: subtitle size step, font, video subtitle look, Q&A text size, the next line on audio, skips, auto-next. */
+  theme?: ThemeSetting;
+  subtitleOrder?: SubtitleOrder;
   subtitleSize?: "s" | "m" | "l" | "xl";
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
@@ -129,6 +151,14 @@ export interface Settings {
   learnAsked: boolean;
   /** Upload transcripts we make to the shared library (anonymous; reading shared ones is always on). */
   shareTranscripts: boolean;
+  /** Cross-device sync via iCloud Drive and/or WebDAV. */
+  sync: SyncSettings;
+  /** First-install intro trailer viewed or skipped (existing onboarded users default to true). */
+  introSeen?: boolean;
+  /** Last opened app version, used to trigger one-time post-upgrade changelog card. */
+  lastSeenVersion?: string;
+  /** Rotation and usage state for per-launch micro-tips. */
+  launchTips?: LaunchTipsState;
 }
 
 export type LearnLevel = "cet4" | "cet6" | "ky" | "ielts";
@@ -184,6 +214,8 @@ export const PRESETS: Provider[] = [
   o("together", "Together AI", "provider", "https://api.together.xyz/v1", "https://api.together.xyz/settings/api-keys"),
   o("fireworks", "Fireworks AI", "provider", "https://api.fireworks.ai/inference/v1", "https://fireworks.ai/account/api-keys"),
   o("cerebras", "Cerebras", "provider", "https://api.cerebras.ai/v1", "https://cloud.cerebras.ai/"),
+  // Bilibili's Index-Translate: a free translation model, OpenAI-compatible, no key needed.
+  o("bilibili", tk("B 站翻译（免费）"), "provider", "https://index-translate.bilibili.com/v1", "https://index-translate.bilibili.com/site/home.html", ["Index-Translate-35B-A3B"], false),
   o("ollama", "Ollama", "local", "http://127.0.0.1:11434/v1", undefined, ["qwen3.5", "gemma4", "gpt-oss:20b"]),
   o("lmstudio", "LM Studio", "local", "http://127.0.0.1:1234/v1", undefined),
   o("magpie", "Magpie", "local", "http://127.0.0.1:3425/v1", "https://github.com/yetone/magpie"),
@@ -399,6 +431,18 @@ export const TTS_SERVICES: TtsService[] = [
   },
 ];
 
+export const DEFAULT_SYNC: SyncSettings = {
+  icloudEnabled: false,
+  icloudDir: "",
+  webdavEnabled: false,
+  webdavUrl: "",
+  webdavPath: "/SubCast",
+  webdavUsername: "",
+  autoSync: true,
+  syncProgress: true,
+  syncContent: true,
+};
+
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
   chatProvider: "deepseek",
@@ -412,6 +456,8 @@ export const DEFAULTS: Settings = {
   autoTranslate: true,
   translateQuality: "fast",
   useShowNotes: true,
+  theme: "auto",
+  subtitleOrder: "zh-first",
   subtitleMode: "bilingual",
   playbackRate: 1,
   asrEngine: "local",
@@ -443,6 +489,9 @@ export const DEFAULTS: Settings = {
   learnPauseCard: false,
   learnAsked: false,
   shareTranscripts: true,
+  sync: { ...DEFAULT_SYNC },
+  introSeen: false,
+  launchTips: { index: 0, used: [], dismissed: 0 },
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -476,7 +525,15 @@ export async function loadSettings(): Promise<Settings> {
     ttsEngine = "system";
   }
   if (!ttsServices[ttsEngine]) ttsEngine = "system";
-  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices });
+  const sync: SyncSettings = { ...DEFAULT_SYNC, ...(raw.sync ?? {}) };
+  const launchTips: LaunchTipsState = {
+    index: raw.launchTips?.index ?? 0,
+    used: Array.isArray(raw.launchTips?.used) ? raw.launchTips.used : [],
+    dismissed: raw.launchTips?.dismissed ?? 0,
+    ...(raw.launchTips?.lastIntroDay ? { lastIntroDay: raw.launchTips.lastIntroDay } : {}),
+  };
+  const introSeen = raw.introSeen ?? (raw.onboarded === true);
+  return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, ttsEngine, ttsServices, sync, launchTips, introSeen });
 }
 
 export type SubtitleMode = "bilingual" | "original" | "translation" | "off";

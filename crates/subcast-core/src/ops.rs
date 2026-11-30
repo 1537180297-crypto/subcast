@@ -68,8 +68,8 @@ pub struct VideoStream {
 /// One address lookup per video at a time: a second request (the player and its fallback can both ask) waits for
 /// the first and then finds its address in the cache, instead of starting another yt-dlp.
 fn stream_lock(video_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = once_cell::sync::Lazy::new(Default::default);
-    let mut m = LOCKS.lock().unwrap();
+    static LOCKS: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = once_cell::sync::Lazy::new(Default::default);
+    let mut m = LOCKS.lock();
     m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
     m.entry(video_id.to_string()).or_default().clone()
 }
@@ -90,11 +90,22 @@ pub struct Favorite {
     pub at: i64,
 }
 
-pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
-    let mut conn = ctx.db.lock().unwrap();
+fn store_count(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<usize> {
+    let mut conn = ctx.db.lock();
     db::upsert_show(&conn, show)?;
     db::upsert_episodes(&mut conn, eps)?;
-    Ok(())
+    let mut reconciled = 0usize;
+    if show.kind != "single" {
+        reconciled += db::reconcile_single_episodes(&mut conn, eps)?;
+    }
+    if show.kind == "qiaomu" {
+        reconciled += db::reconcile_upstream_episodes(&mut conn, &show.id, eps)?;
+    }
+    Ok(reconciled)
+}
+
+pub fn store(ctx: &CoreCtx, show: &Show, eps: &[Episode]) -> Result<()> {
+    store_count(ctx, show, eps).map(|_| ())
 }
 
 /// Fetches any subscription's latest state. Curated 精读 channels also cache their Chinese titles.
@@ -108,7 +119,7 @@ pub async fn fetch_any(ctx: &CoreCtx, feed_url: &str, kind: &str) -> Result<(Sho
             let ch = qiaomu::channel(&id).await?;
             (id, ch)
         };
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         if ch.videos_checked || crate::curated_video::is_audio_only(&source_id) {
             let _ = db::clear_show_videos(&conn, &ch.show.id);
         }
@@ -118,27 +129,82 @@ pub async fn fetch_any(ctx: &CoreCtx, feed_url: &str, kind: &str) -> Result<(Sho
             }
             let _ = tx.commit();
         }
+        for (ep_id, entry_id) in &ch.rss_rewrites {
+            let _ = db::set_blob(&conn, ep_id, "rss-rewrite-id", entry_id);
+        }
         return Ok((ch.show, ch.episodes));
     }
     feeds::fetch_show(feed_url, kind).await
 }
 
+async fn youtube_info_with_fallback(ctx: &CoreCtx, video_id: &str, need_tracks: bool) -> Result<youtube::VideoInfo> {
+    let primary = youtube::video_info(video_id).await;
+    match primary {
+        Ok(info) if !need_tracks || !info.tracks.is_empty() => Ok(info),
+        Ok(info) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    if !yt_info.tracks.is_empty() || (info.channel_id.is_none() && yt_info.channel_id.is_some()) {
+                        return Ok(yt_info);
+                    }
+                }
+            }
+            Ok(info)
+        }
+        Err(err) => {
+            if let Some(ytdlp) = asr::find_ytdlp(&ctx.data) {
+                if let Ok(yt_info) = asr::youtube_video_info(&ytdlp, video_id).await {
+                    return Ok(yt_info);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn resolve_channel_feed_from_url(url: &str) -> Option<String> {
+    match feeds::resolve(url).await {
+        Ok(feeds::Source::Feed(feed)) => Some(feed),
+        _ => None,
+    }
+}
+
 pub async fn youtube_channel_feed(ctx: &CoreCtx, video_id: &str) -> Result<String> {
     let ep_id = short_hash(&format!("single:{video_id}"), 20);
-    if let Some(feed) = db::get_blob(&ctx.db.lock().unwrap(), &ep_id, "youtube-channel-feed")? {
-        return Ok(feed);
+    let cached_author_url = {
+        let conn = ctx.db.lock();
+        if let Some(feed) = db::get_blob(&conn, &ep_id, "youtube-channel-feed")? {
+            return Ok(feed);
+        }
+        db::get_blob(&conn, &ep_id, "single-author-url")?
+    };
+    if let Some(url) = cached_author_url {
+        if let Some(feed) = resolve_channel_feed_from_url(&url).await {
+            let _ = db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed);
+            return Ok(feed);
+        }
     }
-    let info = tokio::time::timeout(std::time::Duration::from_secs(8), youtube::video_info(video_id))
+    let info = tokio::time::timeout(std::time::Duration::from_secs(15), youtube_info_with_fallback(ctx, video_id, false))
         .await
         .map_err(|_| anyhow!("没有在这个页面找到 YouTube 频道"))??;
-    let id = info.channel_id.ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?;
-    let feed = feeds::channel_feed(&id);
-    db::set_blob(&ctx.db.lock().unwrap(), &ep_id, "youtube-channel-feed", &feed)?;
+    let feed = if let Some(id) = info.channel_id {
+        feeds::channel_feed(&id)
+    } else if let Some(url) = info.author_url {
+        resolve_channel_feed_from_url(&url)
+            .await
+            .ok_or_else(|| anyhow!("没有在这个页面找到 YouTube 频道"))?
+    } else {
+        return Err(anyhow!("没有在这个页面找到 YouTube 频道"));
+    };
+    db::set_blob(&ctx.db.lock(), &ep_id, "youtube-channel-feed", &feed)?;
     Ok(feed)
 }
 
 pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
-    let info = youtube::video_info(video_id).await?;
+    if let Some(existing) = db::find_subscribed_episode_by_video(&ctx.db.lock(), video_id)? {
+        return Ok(existing);
+    }
+    let info = youtube_info_with_fallback(ctx, video_id, false).await?;
     let ep = Episode {
         id: short_hash(&format!("single:{video_id}"), 20),
         show_id: "single".into(),
@@ -152,10 +218,16 @@ pub async fn single_youtube(ctx: &CoreCtx, video_id: &str) -> Result<Episode> {
         notes: Some(format!("{}\n\n{}", info.author, info.description)),
         ..Default::default()
     };
-    let mut conn = ctx.db.lock().unwrap();
+    let mut conn = ctx.db.lock();
     db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
     if let Some(id) = info.channel_id {
         let _ = db::set_blob(&conn, &ep.id, "youtube-channel-feed", &feeds::channel_feed(&id));
+    }
+    if !info.author.trim().is_empty() {
+        let _ = db::set_blob(&conn, &ep.id, "single-author", info.author.trim());
+    }
+    if let Some(author_url) = info.author_url.filter(|u| !u.trim().is_empty()) {
+        let _ = db::set_blob(&conn, &ep.id, "single-author-url", author_url.trim());
     }
     Ok(db::get_episode(&conn, &ep.id)?.unwrap_or(ep))
 }
@@ -183,9 +255,16 @@ pub async fn fetch_input(ctx: &CoreCtx, input: &str) -> Result<Fetched> {
         feeds::Source::YouTubeVideo(id) => return Ok(Fetched::Single(single_youtube(ctx, &id).await?)),
         feeds::Source::XiaoyuzhouEpisode(url) => {
             let mut ep = feeds::xiaoyuzhou_episode(&url).await?;
+            if let Some(existing) = db::find_subscribed_episode_by_guid(&ctx.db.lock(), &ep.guid)? {
+                return Ok(Fetched::Single(existing));
+            }
             ep.id = short_hash(&format!("single:{}", ep.guid), 20);
-            let mut conn = ctx.db.lock().unwrap();
+            let author = ep.show_title.clone();
+            let mut conn = ctx.db.lock();
             db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
+            if let Some(a) = author.filter(|s| !s.trim().is_empty()) {
+                let _ = db::set_blob(&conn, &ep.id, "single-author", a.trim());
+            }
             let ep = db::get_episode(&conn, &ep.id)?.unwrap_or(ep);
             return Ok(Fetched::Single(ep));
         }
@@ -252,7 +331,7 @@ pub fn known_show_id(input: &str) -> Option<String> {
 
 pub fn cached_show(ctx: &CoreCtx, input: &str) -> Result<Option<Preview>> {
     let Some(id) = known_show_id(input) else { return Ok(None) };
-    let conn = ctx.db.lock().unwrap();
+    let conn = ctx.db.lock();
     let Some(json) = db::get_blob(&conn, &id, "show-json")? else { return Ok(None) };
     let Ok(show) = serde_json::from_str::<Show>(&json) else { return Ok(None) };
     let fetched_at = db::get_blob(&conn, &id, "fetched-at")?.and_then(|t| t.parse().ok()).unwrap_or(0);
@@ -272,8 +351,11 @@ pub async fn preview_show(ctx: &CoreCtx, input: &str) -> Result<Preview> {
 
 /// Keeps a fetched show's episodes (and the show's details, for its name) without following the show.
 pub fn keep_preview(ctx: &CoreCtx, show: Show, eps: Vec<Episode>) -> Result<Preview> {
-    let mut conn = ctx.db.lock().unwrap();
+    let mut conn = ctx.db.lock();
     db::upsert_episodes(&mut conn, &eps)?;
+    if show.kind == "qiaomu" {
+        let _ = db::reconcile_upstream_episodes(&mut conn, &show.id, &eps);
+    }
     let now = now_ms();
     if let Ok(json) = serde_json::to_string(&show) {
         let _ = db::set_blob(&conn, &show.id, "show-json", &json);
@@ -284,7 +366,7 @@ pub fn keep_preview(ctx: &CoreCtx, show: Show, eps: Vec<Episode>) -> Result<Prev
 }
 
 pub async fn refresh_show(ctx: &CoreCtx, id: &str) -> Result<Show> {
-    let show = db::get_show(&ctx.db.lock().unwrap(), id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let show = db::get_show(&ctx.db.lock(), id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let existing = show.cover.clone();
     let (fresh, eps) = fetch_any(ctx, &show.feed_url, &show.kind).await?;
     let fresh = Show { id: show.id.clone(), kind: show.kind.clone(), ..fresh };
@@ -300,7 +382,7 @@ pub async fn refresh_all(ctx: &CoreCtx) -> Result<Refreshed> {
         return Ok(Refreshed { shows: 0, new_episodes: 0, skipped: true });
     }
     let r = async {
-        let shows: Vec<Show> = db::list_shows(&ctx.db.lock().unwrap())?
+        let shows: Vec<Show> = db::list_shows(&ctx.db.lock())?
             .into_iter()
             .filter(|s| s.kind != "single")
             .collect();
@@ -326,14 +408,14 @@ pub async fn refresh_all(ctx: &CoreCtx) -> Result<Refreshed> {
         for (s, r) in results {
             let Ok(Ok((fresh, eps))) = r else { continue };
             let known = {
-                let conn = ctx.db.lock().unwrap();
+                let conn = ctx.db.lock();
                 let ids = db::list_show_episode_ids(&conn, &s.id).unwrap_or_default();
                 eps.iter().filter(|x| ids.contains(&x.id)).count()
             };
             let fresh = Show { id: s.id.clone(), kind: s.kind.clone(), ..fresh };
-            if store(ctx, &fresh, &eps).is_ok() {
+            if let Ok(reconciled) = store_count(ctx, &fresh, &eps) {
                 ok += 1;
-                fresh_eps += eps.len() - known;
+                fresh_eps += eps.len().saturating_sub(known).saturating_sub(reconciled);
             }
         }
         Ok(Refreshed { shows: ok, new_episodes: fresh_eps, skipped: false })
@@ -435,11 +517,34 @@ fn snippet(text: &str, word: &str) -> String {
     )
 }
 
+pub fn preferred_ui_lang(ctx: &CoreCtx, override_lang: Option<&str>) -> String {
+    if let Some(l) = override_lang.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto")) {
+        return shared::normalize_ui_lang(l);
+    }
+    let conn = ctx.db.lock();
+    let raw = db::get_setting(&conn, "app")
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|s| s["uiLang"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    shared::normalize_ui_lang(&raw)
+}
+
+pub fn preferred_zh_lang(ui_lang: &str) -> &'static str {
+    if shared::normalize_zh_lang(ui_lang) == Some("zh-TW") {
+        "zh-TW"
+    } else {
+        "zh-CN"
+    }
+}
+
 pub async fn youtube_transcript(
     ctx: &CoreCtx,
     ep: &Episode,
     info: &youtube::VideoInfo,
     track: &youtube::Track,
+    want_zh: &str,
 ) -> Result<Transcript> {
     let segs = transcript::resegment(transcript::clean(youtube::fetch_track(track).await?));
     let t = Transcript {
@@ -451,12 +556,12 @@ pub async fn youtube_transcript(
     if t.segments.is_empty() {
         return Ok(t);
     }
-    db::save_transcript(&ctx.db.lock().unwrap(), &t)?;
-    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language) {
+    db::save_transcript(&ctx.db.lock(), &t)?;
+    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language, want_zh) {
         if let Ok(lines) = youtube::fetch_track(zh).await {
             let items = youtube::align(&t.segments, &transcript::clean(lines));
             if items.iter().filter(|x| x.is_some()).count() * 10 >= items.len() * 6 {
-                let conn = ctx.db.lock().unwrap();
+                let conn = ctx.db.lock();
                 db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&items)?)?;
                 db::set_blob(&conn, &ep.id, "zh-engine", "youtube")?;
             }
@@ -466,9 +571,9 @@ pub async fn youtube_transcript(
 }
 
 pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<TrackChoice>> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let Some(vid) = &ep.video_id else { return Ok(vec![]) };
-    let info = youtube::video_info(vid).await?;
+    let info = youtube_info_with_fallback(ctx, vid, true).await?;
     let mut out: Vec<TrackChoice> = Vec::new();
     for t in info.tracks.iter().filter(|t| !t.auto).chain(info.tracks.iter().filter(|t| t.auto)) {
         if !out.iter().any(|c| c.language == t.language) {
@@ -478,32 +583,40 @@ pub async fn youtube_tracks(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Track
     Ok(out)
 }
 
-pub async fn use_youtube_track(ctx: &CoreCtx, episode_id: &str, language: &str, auto: bool) -> Result<Transcript> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+pub async fn use_youtube_track(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    language: &str,
+    auto: bool,
+    lang: Option<&str>,
+) -> Result<Transcript> {
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let vid = ep.video_id.clone().ok_or_else(|| anyhow!("不是视频节目"))?;
-    let info = youtube::video_info(&vid).await?;
+    let info = youtube_info_with_fallback(ctx, &vid, true).await?;
     let track = info
         .tracks
         .iter()
         .find(|t| t.language == language && t.auto == auto)
         .ok_or_else(|| anyhow!("没有这个语言的字幕"))?
         .clone();
-    let t = youtube_transcript(ctx, &ep, &info, &track).await?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
+    let t = youtube_transcript(ctx, &ep, &info, &track, want_zh).await?;
     if t.segments.is_empty() {
         return Err(anyhow!("这条字幕是空的"));
     }
-    db::set_blob(&ctx.db.lock().unwrap(), episode_id, "track-picked", "1")?;
+    db::set_blob(&ctx.db.lock(), episode_id, "track-picked", "1")?;
     Ok(t)
 }
 
-pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<Transcript>> {
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let t = if let Some(vid) = &ep.video_id {
-        let info = youtube::video_info(vid).await?;
+        let info = youtube_info_with_fallback(ctx, vid, true).await?;
         let hint = youtube::script_hint(&info.title).or_else(|| youtube::script_hint(&ep.title));
-        match youtube::choose(&info.tracks, info.original_language.as_deref(), hint) {
+        match youtube::choose(&info.tracks, info.original_language.as_deref(), hint, want_zh) {
             Some(track) => {
-                let t = youtube_transcript(ctx, &ep, &info, track).await?;
+                let t = youtube_transcript(ctx, &ep, &info, track, want_zh).await?;
                 return Ok((!t.segments.is_empty()).then_some(t));
             }
             None => None,
@@ -555,20 +668,30 @@ pub async fn fetch_official_transcript(ctx: &CoreCtx, episode_id: &str) -> Resul
         if t.segments.is_empty() {
             return Ok(None);
         }
-        db::save_transcript(&ctx.db.lock().unwrap(), t)?;
+        db::save_transcript(&ctx.db.lock(), t)?;
     }
     Ok(t)
 }
 
 pub async fn qiaomu_detail(ctx: &CoreCtx, episode_id: &str) -> Result<qiaomu::Detail> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    let d = if matches!(ep.transcript_type.as_deref(), Some("qiaomu-rss") | Some("podscribe")) {
+    let (ep, rewrite_id) = {
+        let conn = ctx.db.lock();
+        let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+        let rewrite_id = db::get_blob(&conn, &ep.id, "rss-rewrite-id")?;
+        (ep, rewrite_id)
+    };
+    let d = if ep.transcript_type.as_deref() == Some("qiaomu") {
+        let link = ep.link.clone().ok_or_else(|| anyhow!("这集没有网页"))?;
+        qiaomu::detail(&link).await?
+    } else if matches!(ep.transcript_type.as_deref(), Some("qiaomu-rss") | Some("podscribe")) {
         qiaomu::Detail { audio: None, deep_read: qiaomu::rss_rewrite(&ep.guid).await?, transcript: None }
+    } else if let Some(entry_id) = rewrite_id {
+        qiaomu::Detail { audio: None, deep_read: qiaomu::rss_rewrite(&entry_id).await?, transcript: None }
     } else {
         let link = ep.link.clone().ok_or_else(|| anyhow!("这集没有网页"))?;
         qiaomu::detail(&link).await?
     };
-    let conn = ctx.db.lock().unwrap();
+    let conn = ctx.db.lock();
     if let (Some(a), None) = (&d.audio, &ep.audio_url) {
         let _ = db::set_audio_url(&conn, &ep.id, a);
     }
@@ -584,9 +707,9 @@ pub async fn learn_clip(ctx: &CoreCtx, episode_id: &str, start: f64, end: f64) -
     if done.exists() {
         return Ok(done.to_string_lossy().into_owned());
     }
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     if let Some(saved) = offline::find(data, episode_id).or_else(|| offline::cached(data, episode_id)) {
-        let map = db::get_blob(&ctx.db.lock().unwrap(), episode_id, "tmap")
+        let map = db::get_blob(&ctx.db.lock(), episode_id, "tmap")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok())
@@ -708,7 +831,7 @@ pub async fn youtube_stream(
     .await
     .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))??;
     let duration = asr::video_duration(video_id);
-    if let Some(d) = duration { let _ = db::fill_video_duration(&ctx.db.lock().unwrap(), video_id, d); }
+    if let Some(d) = duration { let _ = db::fill_video_duration(&ctx.db.lock(), video_id, d); }
     let is_hls = url.contains("m3u8") || url.contains("/manifest/hls");
     if is_hls && mode == "proxy-hls" {
         return Ok(VideoStream { url: hlsproxy::proxied(&url).await?, kind: "hls", duration });
@@ -729,7 +852,7 @@ pub async fn download_episode(ctx: &CoreCtx, episode_id: &str, sink: &dyn Progre
     if let Some(s) = offline::find(&ctx.data, episode_id) {
         return Ok(s);
     }
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let job = format!("dl:{episode_id}");
     let cancel = ctx.job(&job);
     let result = offline::download(&ctx.data, &ep, cancel.clone(), |p| {
@@ -744,10 +867,10 @@ pub async fn download_episode(ctx: &CoreCtx, episode_id: &str, sink: &dyn Progre
 }
 
 pub async fn full_notes(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
-    if let Some(cached) = db::get_blob(&ctx.db.lock().unwrap(), episode_id, "notes-full")? {
+    if let Some(cached) = db::get_blob(&ctx.db.lock(), episode_id, "notes-full")? {
         return Ok(Some(cached).filter(|s| !s.is_empty()));
     }
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let have = ep.notes.as_deref().map(|n| n.chars().count()).unwrap_or(0);
     let mut best: Option<String> = None;
     let mut reached = false;
@@ -773,7 +896,7 @@ pub async fn full_notes(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String
     if out.is_none() && !reached {
         return Ok(None);
     }
-    db::set_blob(&ctx.db.lock().unwrap(), episode_id, "notes-full", out.as_deref().unwrap_or(""))?;
+    db::set_blob(&ctx.db.lock(), episode_id, "notes-full", out.as_deref().unwrap_or(""))?;
     Ok(out)
 }
 
@@ -816,8 +939,18 @@ pub fn clear_temp(ctx: &CoreCtx) -> Result<()> {
     Ok(())
 }
 
-pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
-    let mut hit = shared::lookup(&shared::keys(ep)).await?;
+pub async fn take_shared(ctx: &CoreCtx, ep: &Episode, lang: Option<&str>) -> Option<Transcript> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
+    let mut hit = shared::lookup(&shared::keys(ep), want_zh).await?;
+    let is_zh = hit.language.to_ascii_lowercase().starts_with("zh")
+        || shared::detect_zh_script_segments(&hit.segments).is_some();
+    if is_zh {
+        if let Some(actual) = shared::detect_zh_script_segments(&hit.segments) {
+            if actual != want_zh {
+                return None;
+            }
+        }
+    }
     let translation = hit.translation.take();
     let audio_ref = hit.audio.take().map(|a| align::AudioRef {
         bytes: a.bytes,
@@ -828,17 +961,28 @@ pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
         has_fp: a.fp,
     });
     let t = shared::into_transcript(&ep.id, hit);
-    db::save_transcript(&ctx.db.lock().unwrap(), &t).ok()?;
+    db::save_transcript(&ctx.db.lock(), &t).ok()?;
     if let Some(r) = audio_ref {
         let _ = db::set_blob(
-            &ctx.db.lock().unwrap(),
+            &ctx.db.lock(),
             &ep.id,
             "audio-ref",
             &serde_json::to_string(&r).unwrap_or_default(),
         );
     }
-    if let Some(tr) = translation.filter(|tr| tr.items.len() == t.segments.len() && tr.lang.starts_with("zh")) {
-        let conn = ctx.db.lock().unwrap();
+    if let Some(tr) = translation.filter(|tr| {
+        if tr.items.len() != t.segments.len() {
+            return false;
+        }
+        if shared::normalize_zh_lang(&tr.lang) != Some(want_zh) {
+            return false;
+        }
+        match shared::detect_zh_script_items(&tr.items) {
+            Some(actual) => actual == want_zh,
+            None => true,
+        }
+    }) {
+        let conn = ctx.db.lock();
         let _ = db::set_blob(&conn, &ep.id, "zh", &serde_json::to_string(&tr.items).unwrap_or_default());
         let _ = db::set_blob(&conn, &ep.id, "zh-engine", "shared");
     }
@@ -846,7 +990,7 @@ pub async fn take_shared(ctx: &CoreCtx, ep: &Episode) -> Option<Transcript> {
 }
 
 pub fn audio_ref(ctx: &CoreCtx, episode_id: &str) -> Option<align::AudioRef> {
-    db::get_blob(&ctx.db.lock().unwrap(), episode_id, "audio-ref")
+    db::get_blob(&ctx.db.lock(), episode_id, "audio-ref")
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok())
@@ -861,7 +1005,7 @@ pub async fn align_audio(
     sink: &dyn ProgressSink,
 ) -> Result<Aligned> {
     let (ep, aref, saved) = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
         let aref = db::get_blob(&conn, episode_id, "audio-ref")
             .ok()
@@ -899,7 +1043,7 @@ pub async fn align_audio(
     let cancel = ctx.job(&job);
     let result: Result<Aligned> = async {
         let save = |m: &align::TimeMap| {
-            let _ = db::set_blob(&ctx.db.lock().unwrap(), episode_id, "tmap", &serde_json::to_string(m).unwrap_or_default());
+            let _ = db::set_blob(&ctx.db.lock(), episode_id, "tmap", &serde_json::to_string(m).unwrap_or_default());
         };
         if let Some(a) = &aref {
             let play_bytes = match &local {
@@ -940,7 +1084,7 @@ pub async fn align_audio(
                         .ok_or_else(|| anyhow!("没有拿到字幕对应音频的指纹"))?;
                     a.fp = Some(align::encode_fp(&fp));
                     let _ = db::set_blob(
-                        &ctx.db.lock().unwrap(),
+                        &ctx.db.lock(),
                         episode_id,
                         "audio-ref",
                         &serde_json::to_string(&a).unwrap_or_default(),
@@ -950,7 +1094,7 @@ pub async fn align_audio(
             };
             (align::map_fingerprints(&ref_fp, &play_fp)?, "fingerprint")
         } else {
-            let t = db::get_transcript(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
+            let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
             let model = model.ok_or_else(|| anyhow!("先在「语音识别」里下载一个本机模型，才能自动比对"))?;
             let mut anchors = Vec::new();
             let mut starts = align::probe_starts(secs, 120.0);
@@ -1028,18 +1172,19 @@ async fn listen_probes(
     heard
 }
 
-pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str) -> Result<Option<Transcript>> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    Ok(take_shared(ctx, &ep).await)
+pub async fn shared_transcript(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<Transcript>> {
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    Ok(take_shared(ctx, &ep, lang).await)
 }
 
-pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String]) -> Result<Vec<String>> {
+pub async fn shared_exists(ctx: &CoreCtx, episode_ids: &[String], lang: Option<&str>) -> Result<Vec<String>> {
     let eps: Vec<Episode> = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         episode_ids.iter().take(200).filter_map(|id| db::get_episode(&conn, id).ok().flatten()).collect()
     };
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let lists: Vec<Vec<String>> = eps.iter().map(shared::keys).collect();
-    let hits = shared::existing(&lists).await;
+    let hits = shared::existing(&lists, want_zh).await;
     Ok(eps.into_iter().zip(hits).filter(|(_, h)| *h).map(|(ep, _)| ep.id).collect())
 }
 
@@ -1071,7 +1216,7 @@ async fn run_asr_pipeline(
     }
     emit_asr(sink, &ep.id, "transcribe", 0.0, None, None);
     let use_notes = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         db::get_setting(&conn, "app")
             .ok()
             .flatten()
@@ -1090,7 +1235,7 @@ async fn run_asr_pipeline(
         asr_context::Meta::default()
     };
     let hotwords: Vec<String> = if use_notes {
-        db::get_blob(&ctx.db.lock().unwrap(), &ep.id, "ctx")
+        db::get_blob(&ctx.db.lock(), &ep.id, "ctx")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1207,9 +1352,9 @@ async fn run_asr_pipeline(
         language: out.language,
         segments,
     };
-    db::save_transcript(&ctx.db.lock().unwrap(), &t)?;
+    db::save_transcript(&ctx.db.lock(), &t)?;
     let made_by = json!({ "source": engine_label, "model": model_name });
-    let _ = db::set_blob(&ctx.db.lock().unwrap(), &ep.id, "asr-meta", &made_by.to_string());
+    let _ = db::set_blob(&ctx.db.lock(), &ep.id, "asr-meta", &made_by.to_string());
     Ok((t, engine_label, model_name))
 }
 
@@ -1223,10 +1368,10 @@ pub async fn transcribe(
     skip_shared: bool,
     sink: Arc<dyn ProgressSink>,
 ) -> Result<Transcript> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
     let share_keys = shared::keys(&ep);
     if !skip_shared && (cloud.is_none() || !share_keys.is_empty()) {
-        if let Some(t) = take_shared(ctx, &ep).await {
+        if let Some(t) = take_shared(ctx, &ep, None).await {
             emit_asr(sink.as_ref(), episode_id, "done", 1.0, None, None);
             return Ok(t);
         }
@@ -1282,8 +1427,8 @@ pub async fn transcribe(
                     shared_id: None,
                     has_fp: true,
                 };
-                let _ = db::set_blob(&ctx.db.lock().unwrap(), &ep.id, "audio-ref", &serde_json::to_string(&r).unwrap_or_default());
-                let _ = db::set_blob(&ctx.db.lock().unwrap(), &ep.id, "tmap", &serde_json::to_string(&align::TimeMap::same(bytes)).unwrap_or_default());
+                let _ = db::set_blob(&ctx.db.lock(), &ep.id, "audio-ref", &serde_json::to_string(&r).unwrap_or_default());
+                let _ = db::set_blob(&ctx.db.lock(), &ep.id, "tmap", &serde_json::to_string(&align::TimeMap::same(bytes)).unwrap_or_default());
             }
             if audio.starts_with(&work) {
                 let _ = offline::keep_cached(&ctx.data, &ep.id, &audio);
@@ -1299,7 +1444,7 @@ pub async fn transcribe(
         Ok((t, engine_label, model_name)) => {
             if !share_keys.is_empty() {
                 let (share_on, install) = {
-                    let conn = ctx.db.lock().unwrap();
+                    let conn = ctx.db.lock();
                     let on = db::get_setting(&conn, "app")
                         .ok()
                         .flatten()
@@ -1310,15 +1455,21 @@ pub async fn transcribe(
                 };
                 if share_on {
                     let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+                    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, None));
+                    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+                        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+                    } else {
+                        t.language.clone()
+                    };
                     let translation = {
-                        let conn = ctx.db.lock().unwrap();
+                        let conn = ctx.db.lock();
                         let items: Vec<Option<String>> = t
                             .segments
                             .iter()
-                            .map(|s| db::tr_get(&conn, &short_hash(&format!("zh-CN|{}", s.text), 24)).ok().flatten())
+                            .map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten())
                             .collect();
                         let filled = items.iter().filter(|i| i.is_some()).count();
-                        (filled * 5 >= items.len() * 3).then(|| ("zh-CN".to_string(), items))
+                        (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
                     };
                     let meta = shared::UploadMeta {
                         title: ep.title.clone(),
@@ -1326,7 +1477,7 @@ pub async fn transcribe(
                         duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
                         source: engine_label.into(),
                         model: model_name,
-                        language: t.language.clone(),
+                        language: upload_lang,
                         install,
                         translation,
                         audio: audio_ref(ctx, &ep.id),
@@ -1389,7 +1540,7 @@ pub async fn transcribe_local_file(
         ..Default::default()
     };
     {
-        let mut conn = ctx.db.lock().unwrap();
+        let mut conn = ctx.db.lock();
         db::upsert_episodes(&mut conn, std::slice::from_ref(&ep))?;
     }
     let spec = asr::resolve(&ctx.data, model).ok_or_else(|| anyhow!("未知模型"))?;
@@ -1409,11 +1560,11 @@ pub async fn transcribe_local_file(
         Ok((t, _, _)) => {
             if let Some(last) = t.segments.last() {
                 ep.duration = Some(last.end);
-                let mut conn = ctx.db.lock().unwrap();
+                let mut conn = ctx.db.lock();
                 let _ = db::upsert_episodes(&mut conn, std::slice::from_ref(&ep));
             }
             emit_asr(sink, &ep_id, "done", 1.0, None, None);
-            Ok((db::get_episode(&ctx.db.lock().unwrap(), &ep_id)?.unwrap_or(ep), t))
+            Ok((db::get_episode(&ctx.db.lock(), &ep_id)?.unwrap_or(ep), t))
         }
         Err(err) => {
             emit_asr(sink, &ep_id, "error", 0.0, Some(&err.to_string()), None);
@@ -1422,9 +1573,10 @@ pub async fn transcribe_local_file(
     }
 }
 
-pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str) -> Result<String> {
+pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(ctx, lang));
     let (ep, t, items, made_by, share_on, install) = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
         let t = db::get_transcript(&conn, episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
         let items: Vec<Option<String>> = db::get_blob(&conn, episode_id, "zh")?
@@ -1464,32 +1616,53 @@ pub async fn share_translation(ctx: &CoreCtx, episode_id: &str, engine: &str, mo
     if keys.is_empty() {
         return Ok("skipped".into());
     }
+    let tr_lang = shared::detect_zh_script_items(&items).unwrap_or(want_zh);
+    let upload_lang = if t.language.eq_ignore_ascii_case("zh") || t.language == "auto" {
+        shared::detect_zh_script_segments(&t.segments).unwrap_or(&t.language).to_string()
+    } else {
+        t.language.clone()
+    };
     let meta = shared::UploadMeta {
         title: ep.title.clone(),
         show: ep.show_title.clone().unwrap_or_default(),
         duration: ep.duration.unwrap_or(0.0).max(t.segments.last().map(|s| s.end).unwrap_or(0.0)).max(1.0),
         source,
         model: asr_model,
-        language: t.language.clone(),
+        language: upload_lang,
         install,
-        translation: Some(("zh-CN".to_string(), items)),
+        translation: Some((tr_lang.to_string(), items)),
         audio: audio_ref(ctx, episode_id),
     };
     shared::upload_with(&keys, meta, &t.segments, engine, model).await
 }
 
-pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str) -> Result<Option<String>> {
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    let Some(text) = shared::lookup_guide(&shared::keys(&ep)).await else { return Ok(None) };
-    let conn = ctx.db.lock().unwrap();
+pub async fn shared_guide(ctx: &CoreCtx, episode_id: &str, lang: Option<&str>) -> Result<Option<String>> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
+    let Some(text) = shared::lookup_guide(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        if let Some(actual) = shared::detect_zh_script(&text) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
+    let conn = ctx.db.lock();
     let _ = db::set_blob(&conn, episode_id, "summary", &text);
     let _ = db::set_blob(&conn, episode_id, "summary-from", "shared");
+    let _ = db::set_blob(&conn, episode_id, "summary-lang", &ui_lang);
     Ok(Some(text))
 }
 
-pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str) -> Result<String> {
+pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &str, lang: Option<&str>) -> Result<String> {
+    let ui_lang = preferred_ui_lang(ctx, lang);
+    let guide_lang = if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        shared::detect_zh_script(text).unwrap_or(&ui_lang).to_string()
+    } else {
+        ui_lang
+    };
     let (ep, on, install) = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         let ep = db::get_episode(&conn, episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
         let on = db::get_setting(&conn, "app")
             .ok()
@@ -1504,7 +1677,7 @@ pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &st
     if !on || keys.is_empty() {
         return Ok("skipped".into());
     }
-    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), model, text, install).await
+    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &guide_lang, model, text, install).await
 }
 
 pub fn install_id(conn: &Connection) -> String {
@@ -1627,14 +1800,14 @@ pub async fn translate_texts(ctx: &CoreCtx, texts: &[String], target: Option<&st
     let tl = target.unwrap_or("zh-CN");
     let keys: Vec<String> = texts.iter().map(|t| short_hash(&format!("{tl}|{t}"), 24)).collect();
     let mut out: Vec<Option<String>> = {
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         keys.iter().map(|k| db::tr_get(&conn, k).ok().flatten()).collect()
     };
     let missing: Vec<usize> = (0..texts.len()).filter(|&i| out[i].is_none() && !texts[i].trim().is_empty()).collect();
     if !missing.is_empty() {
         let lines: Vec<String> = missing.iter().map(|&i| texts[i].clone()).collect();
         let done = translate::translate_lines(&lines, tl).await?;
-        let conn = ctx.db.lock().unwrap();
+        let conn = ctx.db.lock();
         let tx = conn.unchecked_transaction()?;
         for (j, &i) in missing.iter().enumerate() {
             if let Some(t) = done.get(j) {
@@ -1648,7 +1821,7 @@ pub async fn translate_texts(ctx: &CoreCtx, texts: &[String], target: Option<&st
 }
 
 pub fn export_opml_xml(ctx: &CoreCtx) -> Result<String> {
-    let shows = db::list_shows(&ctx.db.lock().unwrap())?;
+    let shows = db::list_shows(&ctx.db.lock())?;
     let list: Vec<(String, String)> = shows
         .into_iter()
         .filter(|s| s.feed_url.starts_with("http"))
@@ -1674,13 +1847,13 @@ pub fn export_opml(ctx: &CoreCtx, output_path: Option<&Path>) -> Result<String> 
 }
 
 pub fn get_settings(ctx: &CoreCtx) -> Result<Value> {
-    let raw = db::get_setting(&ctx.db.lock().unwrap(), "app")?;
+    let raw = db::get_setting(&ctx.db.lock(), "app")?;
     Ok(raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null))
 }
 
 pub fn set_settings(ctx: &CoreCtx, settings: &Value) -> Result<()> {
     apply_runtime_settings(settings);
-    db::set_setting(&ctx.db.lock().unwrap(), "app", &settings.to_string())
+    db::set_setting(&ctx.db.lock(), "app", &settings.to_string())
 }
 
 pub async fn refresh_config_with<F>(ctx: &CoreCtx, pubkey: &str, verify: F) -> Result<Value>
@@ -1692,17 +1865,17 @@ where
     verify(pubkey, &body, &sig)?;
     let v: Value = serde_json::from_slice(&body)?;
     apply_remote_config(&v);
-    db::set_setting(&ctx.db.lock().unwrap(), "remote-config", &v.to_string())?;
+    db::set_setting(&ctx.db.lock(), "remote-config", &v.to_string())?;
     Ok(v)
 }
 
 pub fn favorites_list(ctx: &CoreCtx) -> Result<Vec<Favorite>> {
-    let raw = db::get_blob(&ctx.db.lock().unwrap(), "_app", "favorites")?;
+    let raw = db::get_blob(&ctx.db.lock(), "_app", "favorites")?;
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
 }
 
 pub fn favorites_add(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Favorite>> {
-    let mut conn = ctx.db.lock().unwrap();
+    let mut conn = ctx.db.lock();
     let mut out = Vec::new();
     db::update_blob(&mut conn, "_app", "favorites", |cur| {
         let mut favs: Vec<Favorite> = cur.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -1716,7 +1889,7 @@ pub fn favorites_add(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Favorite>> {
 }
 
 pub fn favorites_remove(ctx: &CoreCtx, episode_id: &str) -> Result<Vec<Favorite>> {
-    let mut conn = ctx.db.lock().unwrap();
+    let mut conn = ctx.db.lock();
     let mut out = Vec::new();
     db::update_blob(&mut conn, "_app", "favorites", |cur| {
         let mut favs: Vec<Favorite> = cur.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -1798,9 +1971,9 @@ pub async fn clip_video_full(
     if opts.ranges.is_empty() {
         anyhow::bail!("请至少指定一个时间范围"); // i18n-ignore
     }
-    let ep = db::get_episode(&ctx.db.lock().unwrap(), &opts.episode_id)?
+    let ep = db::get_episode(&ctx.db.lock(), &opts.episode_id)?
         .ok_or_else(|| anyhow!("节目不存在"))?;
-    let show = db::get_show(&ctx.db.lock().unwrap(), &ep.show_id)?;
+    let show = db::get_show(&ctx.db.lock(), &ep.show_id)?;
     let video_id = ep
         .video_id
         .clone()
@@ -1882,7 +2055,7 @@ pub async fn clip_video_full(
 
     let (transcript_segs, zh) = {
         // The lock is let go first: load_episode_zh takes it again (holding it here hung every CLI clip).
-        let tr = db::get_transcript(&ctx.db.lock().unwrap(), &ep.id)?
+        let tr = db::get_transcript(&ctx.db.lock(), &ep.id)?
             .map(|t| t.segments)
             .unwrap_or_default();
         (tr, crate::ai::load_episode_zh(ctx, &ep.id))

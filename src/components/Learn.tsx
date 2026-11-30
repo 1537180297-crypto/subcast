@@ -8,10 +8,11 @@ import { create } from "zustand";
 import { api, errorText, llmChat, type AnkiNote, type Episode, type Segment } from "../lib/api";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { WORD_RE, isNew, loadDict, lookup, tagLabel, useDict, type Entry } from "../lib/dict";
+import { WORD_RE, isNew, loadDict, looksEnglish, lookup, tagLabel, useDict, type Entry } from "../lib/dict";
 import { clipKey, playClip, prefetchClip, prepareClip, speak, stopClip, toggleClip, useClipState } from "../lib/clip";
-import { Rating, intervals, isMastered, remindReview, reviewQueue, toCsv, useDueCount, useWords, type Grade, type Word } from "../lib/words";
-import { llmReady } from "../lib/jobs";
+import { flyWordToNav } from "../lib/motion";
+import { Rating, intervals, isMastered, own, remindReview, reviewQueue, toCsv, useDueCount, useWords, type Grade, type Word } from "../lib/words";
+import { llmReady, useJobs } from "../lib/jobs";
 import { providerFor, seekSoon, useStore } from "../store";
 import { clock } from "../lib/format";
 import { t, tk, useLang } from "../lib/i18n";
@@ -44,7 +45,7 @@ const fmtWait = (ms: number) => {
 };
 
 const dueLabel = (w: Word, now: number) => {
-  if (w.card.state === 0) return { text: t("新词"), now: false };
+  if (!w.card || w.card.state === 0) return { text: t("新词"), now: false };
   if (w.card.due <= now) return { text: t("今天"), now: true };
   return { text: t("{wait}后", { wait: fmtWait(w.card.due - now) }), now: false };
 };
@@ -103,10 +104,10 @@ export const LearnText = memo(function LearnText({ text, marks }: { text: string
       {parts.map((part, idx) => {
         if (typeof part === "string") return part;
         // In the word book: learning (tinted) or mastered (just coloured); otherwise new for this level, unless known.
-        const w = part.lemma ? marks.saved[part.lemma] : undefined;
+        const w = part.lemma ? own(marks.saved, part.lemma) : undefined;
         const cls = w
           ? (isMastered(w) ? " got" : " saved")
-          : part.lemma && marks.mark && part.isNewBase && !marks.known[part.lemma]
+          : part.lemma && marks.mark && part.isNewBase && !own(marks.known, part.lemma)
             ? " new"
             : "";
         return <span key={idx} className={`lw${cls}`}>{part.raw}</span>;
@@ -118,13 +119,13 @@ export const LearnText = memo(function LearnText({ text, marks }: { text: string
 export interface CardTarget { el: HTMLElement; token: string; seg: Segment; zh?: string | null }
 
 /** The word card for a clicked word: meaning, what it means in this sentence, the speaker's voice, save. */
-export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Episode; onClose: () => void }) {
+export function WordCard({ target, ep, onClose, className }: { target: CardTarget; ep: Episode; onClose: () => void; className?: string }) {
   useLang((s) => s.lang);
   const data = useDict((s) => s.data);
   const entry = useMemo(() => (data ? lookup(data, target.token) : null), [data, target.token]);
   const id = entry?.lemma ?? target.token.toLowerCase();
-  const saved = useWords((s) => s.words[id]);
-  const known = useWords((s) => !!s.known[id]);
+  const saved = useWords((s) => own(s.words, id));
+  const known = useWords((s) => !!own(s.known, id));
   const aiOn = useStore((s) => s.settings.learnAi);
   const [ctx, setCtx] = useState<string | null>(saved?.ctx ?? null);
   const [ctxState, setCtxState] = useState<"idle" | "loading" | "none" | "error">("idle");
@@ -139,6 +140,8 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
 
   // Below the word, or above it when there is no room; kept inside the window.
   const place = useCallback(() => {
+    // A subtitle line that moved on took the word with it: stay where the card is.
+    if (!target.el.isConnected) { setPos((p) => (p.visibility === "hidden" ? { left: 12, bottom: 12 } : p)); return; }
     const r = target.el.getBoundingClientRect();
     const h = box.current?.offsetHeight ?? 240;
     const w = 320;
@@ -160,6 +163,8 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
     const scroll = (e: Event) => {
       if (box.current?.contains(e.target as Node)) return;
       const scroller = e.target instanceof HTMLElement ? e.target : null;
+      // A list scrolling somewhere else (the transcript following along while a word over the video is open).
+      if (scroller && !scroller.contains(target.el)) return;
       // Ignore programmatic auto-scroll (and tiny scroll jitter) while the word is still visible: follow it instead.
       const autoUntil = Number(scroller?.dataset.autoScrollUntil ?? 0);
       const r = target.el.getBoundingClientRect();
@@ -189,18 +194,20 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
         if (!live) return;
         const text = r.trim().replace(/^["“]|["”]$/g, "").slice(0, 120);
         setCtx(text); setCtxState("idle");
-        if (useWords.getState().words[id]) useWords.getState().update(id, { ctx: text });
+        if (own(useWords.getState().words, id)) useWords.getState().update(id, { ctx: text });
       } catch { if (live) setCtxState("error"); }
     })();
     return () => { live = false; };
   }, [aiOn, target.token, target.seg.text, ctxTry]);
 
   const add = () => {
+    const alreadySaved = !!own(useWords.getState().words, id);
     useWords.getState().add({
       id, word: target.token, ipa: entry?.ipa ?? "", meaning: entry?.meaning ?? ctx ?? "", ctx: ctx ?? undefined,
       tag: entry ? tagLabel(entry.tags) : "", sentence: target.seg.text, sentenceZh: target.zh ?? undefined,
       episodeId: ep.id, episodeTitle: ep.title, showTitle: ep.showTitle, start: target.seg.start, end: target.seg.end,
     });
+    if (!alreadySaved) flyWordToNav(target.el, target.token);
     useStore.getState().notify(t("已加入生词本：{word}", { word: entry?.lemma ?? target.token }));
     // The sentence's own audio, cut now, so review plays it at once.
     prefetchClip(ep.id, target.seg.start, target.seg.end);
@@ -208,7 +215,7 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
   const label = entry ? tagLabel(entry.tags) : "";
 
   return createPortal(
-    <div ref={box} className="word-card" style={pos} role="dialog" aria-label={entry?.lemma ?? target.token}>
+    <div ref={box} className={`word-card${className ? ` ${className}` : ""}`} style={pos} role="dialog" aria-label={entry?.lemma ?? target.token}>
       <div className="wc-head">
         <span className="wc-word">{entry?.lemma ?? target.token}</span>
         {label && <span className="pill">{t(label)}</span>}
@@ -235,6 +242,51 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
     </div>,
     document.body,
   );
+}
+
+/** Marks for the subtitles over the video or under the cover, which have no transcript panel of their own. */
+export function useSubtitleMarks(epId: string): LearnMarks | null {
+  const english = useJobs((s) => {
+    const tr = s.transcripts[epId];
+    return tr ? looksEnglish(tr.language, tr.segments.slice(0, 20).map((x) => x.text).join(" ")) : false;
+  });
+  const marks = useLearnMarks(english);
+  const card = useStore((s) => s.settings.learnCard);
+  return card ? marks : null;
+}
+
+/** The word card opened from those subtitles. It always pauses (the line would move on and take the word with
+ *  it, which is why Language Reactor and asbplayer pause on lookup), and plays again on close if it paused. */
+export function useSubCard(epId: string) {
+  const [card, setCard] = useState<CardTarget | null>(null);
+  const paused = useRef(false);
+  const open = !!card;
+  const resume = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const s = useStore.getState();
+    window.clearTimeout(resume.current);
+    if (open) {
+      if (s.current?.id === epId && s.playing) { s.player?.toggle(); paused.current = true; }
+    } else if (paused.current) {
+      // A moment later, so clicking from one word straight to the next doesn't play a beat in between.
+      resume.current = window.setTimeout(() => {
+        paused.current = false;
+        const now = useStore.getState();
+        if (now.current?.id === epId && !now.playing) now.player?.toggle();
+      }, 300);
+    }
+  }, [open, epId]);
+  useEffect(() => () => window.clearTimeout(resume.current), []);
+  const closedAt = useRef(0);
+  const close = useCallback(() => { closedAt.current = performance.now(); setCard(null); }, []);
+  /** A card is open, or closed a moment ago by the press now under way (the card closes itself on pointerdown,
+   *  before the subtitle's own handler runs), so that press shouldn't also play or pause. */
+  const busy = useCallback(() => open || performance.now() - closedAt.current < 400, [open]);
+  /** Opens the card for a clicked word, or closes it when that word's card is already open. */
+  const pick = useCallback((el: HTMLElement, seg: Segment, zh?: string | null) => {
+    setCard((c) => (c?.el === el ? null : { el, token: el.textContent ?? "", seg, zh }));
+  }, []);
+  return { card, pick, close, busy };
 }
 
 const CTX_PROMPT = "你是耐心的英语老师。用户给出一个英文单词和它所在的句子。用一句简短的中文（不超过 40 个字）说明这个词在这句话里的具体意思，可以点出它和句中其他部分的关系。只输出这句解释，不要重复单词，不要加引号。"; // i18n-ignore (prompt)
@@ -277,7 +329,7 @@ function episodeWords(segments: Segment[], data: LearnMarks["data"], level: Lear
   segments.forEach((seg, idx) => {
     for (const m of seg.text.matchAll(WORD_RE)) {
       const e = lookup(data, m[0]);
-      if (!e || known[e.lemma] || !isNew(e, level)) continue;
+      if (!e || own(known, e.lemma) || !isNew(e, level)) continue;
       const i = m.index ?? 0;
       if (/^[A-Z]/.test(m[0]) && (i > 0 || !e.tags)) continue;
       const f = found.get(e.lemma);
@@ -296,7 +348,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
   // Known words as of opening: marking the rest known shouldn't empty the list under you.
   const [known] = useState(() => useWords.getState().known);
   const list = useMemo(() => (data ? episodeWords(segments, data, level, known) : []), [data, segments, level, known]);
-  const fresh = list.filter((f) => !words[f.entry.lemma]);
+  const fresh = list.filter((f) => !own(words, f.entry.lemma));
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [saying, setSaying] = useState<string | null>(null);
   useEffect(() => { setPicked(new Set(fresh.slice(0, 15).map((f) => f.entry.lemma))); }, [list.length]);
@@ -331,7 +383,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
         <p className="muted small ew-note">{t("按难度从高到低排列，默认勾选前 15 个还没收藏的词。认识的词可以取消勾选，再标为认识。")}</p>
         <div className="ew-list">
           {list.map((f) => {
-            const have = !!words[f.entry.lemma];
+            const have = !!own(words, f.entry.lemma);
             return (
               <label key={f.entry.lemma} className={`ew-item${have ? " have" : ""}`}>
                 <input type="checkbox" checked={have || picked.has(f.entry.lemma)} disabled={have} onChange={() => toggle(f.entry.lemma)} />
@@ -355,7 +407,7 @@ export function EpisodeWords({ ep, segments, zh, onClose }: { ep: Episode; segme
         <div className="modal-foot">
           <button className="btn ghost ew-know" disabled={!rest.length} onClick={knowRest} title={t("没勾选的词以后不再标成生词，可以在 设置 › 学英语 里清空")}>{picked.size ? t("加入，其余 {n} 个标为认识", { n: rest.length }) : t("{n} 个都标为认识", { n: rest.length })}</button>
           <span className="spacer" />
-          <button className="btn" onClick={onClose}>{t("取消")}</button><button className="btn primary" disabled={!picked.size} onClick={addPicked}>{t("加入 {n} 个词", { n: [...picked].filter((id) => !words[id]).length })}</button></div>
+          <button className="btn" onClick={onClose}>{t("取消")}</button><button className="btn primary" disabled={!picked.size} onClick={addPicked}>{t("加入 {n} 个词", { n: [...picked].filter((id) => !own(words, id)).length })}</button></div>
       </>}
     </Modal>
   );
@@ -568,7 +620,7 @@ function WordRow({ w, now }: { w: Word; now: number }) {
 /** A saved word in full: meanings, its sentence in the speaker's voice, where it came from, how review is going. */
 function WordDetail({ id, list, onClose }: { id: string; list: Word[]; onClose: () => void }) {
   useLang((s) => s.lang);
-  const w = useWords((s) => s.words[id]);
+  const w = useWords((s) => own(s.words, id));
   const idx = list.findIndex((x) => x.id === id);
   const step = useCallback((d: number) => { const n = list[idx + d]; if (n) { stopClip(); useWordDetail.setState({ id: n.id }); } }, [list, idx]);
   useEffect(() => {
@@ -823,7 +875,7 @@ function Review({ queue, onDone }: { queue: Word[]; onDone: () => void }) {
   // The answer Enter takes: a spelling result decides it; otherwise 记得.
   const suggest: Grade = spelled ? (spelled.ok ? (spelled.hints ? Rating.Hard : Rating.Good) : Rating.Again) : Rating.Good;
   const w = list[i];
-  const gaps = useMemo(() => (w ? intervals(useWords.getState().words[w.id] ?? w) : null), [w, flipped]);
+  const gaps = useMemo(() => (w ? intervals(own(useWords.getState().words, w.id) ?? w) : null), [w, flipped]);
   useEffect(() => {
     if (w) void playWord(w);
     for (const n of list.slice(i + 1, i + 4)) prefetchClip(n.episodeId, n.start, n.end);

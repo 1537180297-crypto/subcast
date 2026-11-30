@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { TopBar } from "./Chrome";
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t, tk } from "../lib/i18n";
+import { scheduleAutoSync } from "../lib/sync";
 import { rememberEpisodes, updateCachedProgress } from "../lib/cache";
 
 class PanelBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
@@ -40,7 +41,10 @@ import { SubtitleTune } from "./SubtitleTune";
 import { pieceAt, pieces } from "../lib/pieces";
 import { setSubLift } from "../lib/reading";
 import { subtitleModeFor } from "../lib/settings";
+import { isUntranslated } from "../lib/translationCheck";
 import { activeIndex, TranscriptPanel } from "./TranscriptPanel";
+import { LearnText, WordCard, useSubCard, useSubtitleMarks, type LearnMarks } from "./Learn";
+import { burstFavorite, reducedMotion } from "../lib/motion";
 
 type Tab = "transcript" | "deep" | "chat" | "summary";
 const TAB_NAMES: Record<Tab, string> = { transcript: tk("字幕"), deep: tk("乔木精读"), chat: tk("AI 问答"), summary: tk("AI 导读") };
@@ -59,10 +63,11 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   // Something only this audio has (an ad, most likely): say so instead of holding a line that isn't being said.
   const gapLeft = useStore((s) => (s.current?.id === ep.id && s.gapEnd && s.rawTime != null ? Math.ceil(s.gapEnd - s.rawTime) : 0));
   const segs = transcript?.segments;
-  const pos = useStore(useShallow((s) => {
+  const livePos = useStore(useShallow((s) => {
     if (!segs?.length) return { i: -1, k: 0 };
     const t = s.current?.id === ep.id ? s.time : ep.progress;
     const i = Math.max(0, activeIndex(segs, t));
@@ -73,6 +78,52 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
     const origPs = pieces(seg.text, cjk);
     return { i, k: pieceIndex(origPs, progress) };
   }));
+  const marks = useSubtitleMarks(ep.id);
+  const { card, pick, close } = useSubCard(ep.id);
+  // While a word card is open the lines hold still, so the word stays under it.
+  const held = useRef(livePos);
+  if (!card) held.current = livePos;
+  const pos = held.current;
+  const progRef = useRef<HTMLSpanElement>(null);
+  const segStart = segs?.[pos.i]?.start ?? 0;
+  const segEnd = segs?.[pos.i]?.end ?? 0;
+  const segOrigText = segs?.[pos.i]?.text ?? "";
+  const isPlayingHere = useStore((s) => s.current?.id === ep.id && s.playing);
+
+  useEffect(() => {
+    const el = progRef.current;
+    if (!el || reducedMotion()) return;
+    if (!segOrigText || pos.i < 0) {
+      el.style.transform = "scaleX(0)";
+      return;
+    }
+    const cjk = /[\u4e00-\u9fff]/.test(segOrigText);
+    const ps = pieces(segOrigText, cjk);
+    const totalLen = ps.reduce((acc, p) => acc + p.length, 0) || 1;
+    let accLen = 0;
+    for (let j = 0; j < pos.k; j++) accLen += ps[j]?.length ?? 0;
+    const pStart = accLen / totalLen;
+    const pLen = Math.max(0.05, (ps[pos.k]?.length ?? 1) / totalLen);
+    const dur = Math.max(0.5, segEnd - segStart);
+
+    const paint = () => {
+      const st = useStore.getState();
+      if (st.current?.id !== ep.id) return;
+      const overall = Math.min(1, Math.max(0, (st.time - segStart) / dur));
+      const frac = Math.min(1, Math.max(0, (overall - pStart) / pLen));
+      if (progRef.current) progRef.current.style.transform = `scaleX(${frac.toFixed(3)})`;
+    };
+    paint();
+    if (!isPlayingHere) return;
+    let raf = 0;
+    const loop = () => {
+      paint();
+      raf = window.requestAnimationFrame(loop);
+    };
+    raf = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(raf);
+  }, [ep.id, pos.i, pos.k, segStart, segEnd, segOrigText, isPlayingHere]);
+
   if (!transcript || mode === "off") return null;
   if (gapLeft > 0) return (
     <div className="asub asub-gap" aria-live="off">
@@ -86,23 +137,52 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   if (!seg) return null;
   const cjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
   const origPs = pieces(seg.text, cjk(seg.text));
-  const zh = items?.[i];
+  const zhRaw = items?.[i];
+  const zh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : undefined;
   const zhPs = zh ? pieces(zh, true) : [];
   // The translation has its own pieces; the matching one is at the same share of the block.
   const kz = zhPs.length ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9)) : 0;
   const nextSeg = segs[i + 1];
-  const nextZh = items?.[i + 1];
+  const nextZhRaw = items?.[i + 1];
+  const nextZh = nextSeg && nextZhRaw && !isUntranslated(nextSeg.text, nextZhRaw) ? nextZhRaw : undefined;
   const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined };
   const nextLine = k + 1 < origPs.length
     ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined }
     : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text))[0], zh: nextZh ? pieces(nextZh, true)[0] : undefined } : null;
-  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string) => (
-    <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
-      {l.zh && mode !== "original" && <p className="sub-zh">{l.zh}</p>}
-      {(mode !== "translation" || !l.zh) && <p className="sub-orig">{l.orig}</p>}
+  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string, at: number) => {
+    const zhEl = l.zh && mode !== "original" ? <p key="zh" className="sub-zh">{l.zh}</p> : null;
+    const origEl =
+      mode !== "translation" || !l.zh ? (
+        <p key="orig" className="sub-orig">
+          <SubText text={l.orig} marks={marks} />
+          {role === "now" && <span className="asub-progress" ref={progRef} aria-hidden="true" />}
+        </p>
+      ) : null;
+    return (
+      <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"} data-i={at}>
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
+      </div>
+    );
+  };
+  const onClick = (e: React.MouseEvent) => {
+    const el = marks && (e.target as HTMLElement).closest<HTMLElement>(".lw");
+    const at = Number(el?.closest<HTMLElement>("[data-i]")?.dataset.i);
+    if (!el || !segs[at]) return;
+    e.stopPropagation();
+    pick(el, segs[at], items?.[at]);
+  };
+  return (
+    <div className={`asub${marks ? " sub-learn" : ""}`} aria-live="off" onClick={onClick}>
+      {line(nowLine, "now", `${i}-${k}`, i)}
+      {nextLine && line(nextLine, "next", `${i}-${k}-n`, k + 1 < origPs.length ? i : i + 1)}
+      {card && <WordCard target={card} ep={ep} onClose={close} />}
     </div>
   );
-  return <div className="asub" aria-live="off">{line(nowLine, "now", `${i}-${k}`)}{nextLine && line(nextLine, "next", `${i}-${k}-n`)}</div>;
+}
+
+/** A subtitle line with its English words clickable when the learning mode is on, plain text otherwise. */
+function SubText({ text, marks }: { text: string; marks: LearnMarks | null }) {
+  return marks ? <LearnText text={text} marks={marks} /> : <>{text}</>;
 }
 
 function SubtitleOverlay({ ep }: { ep: Episode }) {
@@ -117,14 +197,19 @@ function SubtitleLine({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
   const mode = useStore((s) => subtitleModeFor(s.settings, ep));
-  const drag = useRef<{ y: number; lift: number; h: number; moved: boolean } | null>(null);
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
+  const drag = useRef<{ y: number; lift: number; h: number; moved: boolean; word: HTMLElement | null; hadCard: boolean } | null>(null);
+  const marks = useSubtitleMarks(ep.id);
+  const { card, pick, close, busy } = useSubCard(ep.id);
+  /** The word last clicked and when, so the second click of a double-click doesn't close its card again. */
+  const lastWord = useRef<{ el: HTMLElement; at: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   // A click plays or pauses a moment later, so a double-click (back to the usual place) doesn't do both.
   const click = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(click.current), []);
   // Only the piece being shown is subscribed to, so the overlay re-renders when the words change, not every tick.
   const segs = transcript?.segments;
-  const cue = useStore(useShallow((s) => {
+  const liveCue = useStore(useShallow((s) => {
     if (!segs?.length) return { i: -1, orig: "", zh: "" };
     const t = s.current?.id === ep.id ? s.time : ep.progress;
     const i = activeIndex(segs, t);
@@ -133,18 +218,25 @@ function SubtitleLine({ ep }: { ep: Episode }) {
     const progress = Math.min(1, Math.max(0, (t - seg.start) / Math.max(0.5, seg.end - seg.start)));
     const cjk = /[一-鿿]/.test(seg.text);
     const zhRaw = items?.[i];
+    const validZh = zhRaw && !isUntranslated(seg.text, zhRaw) ? zhRaw : "";
     return {
       i,
       orig: pieceAt(seg.text, cjk, progress),
-      zh: zhRaw ? pieceAt(zhRaw, true, progress) : "",
+      zh: validZh ? pieceAt(validZh, true, progress) : "",
     };
   }));
+  // While a word card is open the line holds still, so the word stays under it.
+  const held = useRef(liveCue);
+  if (!card) held.current = liveCue;
+  const cue = held.current;
   if (mode === "off" || cue.i < 0) return null;
   const down = (e: React.PointerEvent<HTMLDivElement>) => {
     const video = e.currentTarget.closest<HTMLElement>(".video");
     if (e.button !== 0 || !video) return;
+    // Pointer capture retargets the release to the box, so the word under the press is noted now.
+    const word = marks ? (e.target as HTMLElement).closest<HTMLElement>(".lw") : null;
     e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { y: e.clientY, lift: useStore.getState().settings.subtitleLift ?? 0, h: video.clientHeight || 1, moved: false };
+    drag.current = { y: e.clientY, lift: useStore.getState().settings.subtitleLift ?? 0, h: video.clientHeight || 1, moved: false, word, hadCard: busy() };
   };
   const move = (e: React.PointerEvent) => {
     const d = drag.current;
@@ -158,14 +250,29 @@ function SubtitleLine({ ep }: { ep: Episode }) {
     const d = drag.current;
     drag.current = null;
     setDragging(false);
-    if (d && !d.moved) { window.clearTimeout(click.current); click.current = window.setTimeout(() => useStore.getState().player?.toggle(), 260); }
+    if (!d || d.moved) return;
+    window.clearTimeout(click.current);
+    const seg = segs?.[cue.i];
+    if (d.word && seg) {
+      // A click on a word opens its card instead of playing or pausing.
+      const last = lastWord.current;
+      lastWord.current = { el: d.word, at: performance.now() };
+      if (last?.el === d.word && performance.now() - last.at < 350) return;
+      pick(d.word, seg, items?.[cue.i]);
+      return;
+    }
+    // A click that closed the card is just that; the card resumes playback itself.
+    if (d.hadCard) return;
+    click.current = window.setTimeout(() => useStore.getState().player?.toggle(), 260);
   };
+  const zhEl = cue.zh && mode !== "original" ? <p key="zh" className="sub-zh">{cue.zh}</p> : null;
+  const origEl = (mode !== "translation" || !cue.zh) ? <p key="orig" className="sub-orig"><SubText text={cue.orig} marks={marks} /></p> : null;
   return (
     <div className="subtitle-overlay">
-      <div className={`sub-box ${dragging ? "dragging" : ""}`} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onDoubleClick={(e) => { e.stopPropagation(); window.clearTimeout(click.current); setSubLift(0); }}>
-        {cue.zh && mode !== "original" && <p className="sub-zh">{cue.zh}</p>}
-        {(mode !== "translation" || !cue.zh) && <p className="sub-orig">{cue.orig}</p>}
+      <div className={`sub-box ${dragging ? "dragging" : ""}${marks ? " sub-learn" : ""}`} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onDoubleClick={(e) => { e.stopPropagation(); window.clearTimeout(click.current); if (!(e.target as HTMLElement).closest(".lw")) setSubLift(0); }}>
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
       </div>
+      {card && <WordCard target={card} ep={ep} onClose={close} className="over-video" />}
     </div>
   );
 }
@@ -236,7 +343,21 @@ function useShowSubscription(ep: Episode) {
       if (!r.show) { notify(t("找不到这个节目的订阅源")); return; }
       setInput(r.show.feedUrl);
       await reloadShows();
+      scheduleAutoSync();
       notify(t("已订阅「{name}」", { name: showName(r.show.title) }));
+      if (ep.showId === "single") {
+        void useStore.getState().reloadSingles();
+        const stillThere = await api.getEpisode(ep.id).catch(() => null);
+        if (!stillThere) {
+          const list = await api.listEpisodes(r.show.id, 300).catch(() => [] as Episode[]);
+          const merged = list.find((x) => (ep.videoId && x.videoId === ep.videoId) || (ep.guid && x.guid === ep.guid));
+          if (merged) {
+            const st = useStore.getState();
+            if (st.current?.id === ep.id) st.set({ current: { ...merged, progress: st.time || merged.progress } });
+            st.go({ kind: "episode", id: merged.id });
+          }
+        }
+      }
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
   };
@@ -249,11 +370,12 @@ function useShowSubscription(ep: Episode) {
       await api.removeShow(show.id, ep.id);
       setInput(show.feedUrl);
       await reloadShows();
+      scheduleAutoSync();
       notify(t("已取消订阅「{name}」", { name: label }));
     } catch (e) { notify(errorText(e)); }
     finally { setBusy(false); }
   };
-  return { canSub, subscribed, busy, subscribe, unsubscribe };
+  return { canSub, subscribed, busy, input, subscribe, unsubscribe };
 }
 
 /** Overflow menu on the episode header so secondary actions never crowd the title. */
@@ -527,23 +649,46 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
       <div className={`ep-body ${panelOpen ? "" : "panel-collapsed"}`} style={{ "--panel-w": `${panelOpen ? panel : 0}px` } as React.CSSProperties}>
         <div className="ep-leftcol">
         <TopBar />
-        <section className="ep-left" ref={leftRef}>
+        <section className={`ep-left ${below ? "transcript-below" : ""}`} ref={leftRef}>
           <div className="ep-title-block">
             <div className="ep-title">
               <p className="meta-line">
-                {[ep.showTitle && ep.showId !== "single" ? (hasShow ? <button key="s" className="show-link" title={t("查看这档节目的全部单集")} onClick={() => go({ kind: "show", id: ep.showId })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>) : null, date(ep.published), duration(ep.duration)].filter(Boolean).map((x, i) => <span key={i}>{i > 0 && " · "}{x}</span>)}
+                {[
+                  ep.showTitle
+                    ? ep.showId !== "single"
+                      ? (hasShow ? <button key="s" className="show-link" title={t("查看这档节目的全部单集")} onClick={() => go({ kind: "show", id: ep.showId })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>)
+                      : (sub.input ? <button key="s" className="show-link" title={t("查看这个频道")} onClick={() => go({ kind: "channel", input: sub.input! })}>{showDisplay}</button> : <span key="s">{showDisplay}</span>)
+                    : null,
+                  date(ep.published),
+                  duration(ep.duration),
+                ].filter(Boolean).map((x, i) => <span key={i}>{i > 0 && " · "}{x}</span>)}
                 {sub.canSub && !sub.subscribed && (
                   <button type="button" className="ep-sub-inline" disabled={sub.busy} onClick={() => void sub.subscribe()} title={t("订阅这个节目")}>
                     {sub.busy ? <Loader2 size={11} className="spin" /> : <Plus size={11} />} {t("订阅")}
                   </button>
                 )}
                 {watched && <span className="ep-watched-tag"><Check size={11} strokeWidth={2.5} /> {t("已看")}</span>}
+                {epShow?.kind === "qiaomu" && !hasDeep && (
+                  <span className="ep-deep-pending" title={t("已同步官方最新音频，乔木精读上线后会自动补齐")}>
+                    <BookOpen size={11} /> {t("精读生成中")}
+                  </span>
+                )}
               </p>
               <h1>{titleZh ?? ep.title}</h1>
               {titleZh && titleZh !== ep.title && <p className="orig-line clamp1">{ep.title}</p>}
             </div>
             {!panelOpen && <button className="round-btn" title={t("显示字幕栏（⌘\\）")} onClick={() => put({ panelOpen: true })}><PanelRightOpen size={15} /></button>}
-            <button className={`round-btn fav-btn ${fav ? "on" : ""}`} aria-pressed={fav} title={fav ? t("取消收藏") : t("收藏这一集")} onClick={() => toggleFavorite(ep)}><Bookmark size={15} fill={fav ? "currentColor" : "none"} /></button>
+            <button
+              className={`round-btn fav-btn ${fav ? "on" : ""}`}
+              aria-pressed={fav}
+              title={fav ? t("取消收藏") : t("收藏这一集")}
+              onClick={(e) => {
+                if (!fav) burstFavorite(e.currentTarget);
+                toggleFavorite(ep);
+              }}
+            >
+              <Bookmark size={15} fill={fav ? "currentColor" : "none"} />
+            </button>
             <DownloadButton ep={ep} />
             <EpisodeMoreMenu ep={ep} isCurrent={isCurrent} watched={watched} sub={sub} />
           </div>

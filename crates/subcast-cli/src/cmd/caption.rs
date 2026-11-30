@@ -90,7 +90,7 @@ pub async fn run_caption(ctx: &CoreCtx, args: CaptionArgs, out: Out) -> Result<(
     let tr = ensure_transcript(ctx, &ep, true, true).await?;
     let zh = ai::load_episode_zh(ctx, &ep.id);
     let tmap: Option<align::TimeMap> = if args.align_clock {
-        db::get_blob(&ctx.db.lock().unwrap(), &ep.id, "tmap")?
+        db::get_blob(&ctx.db.lock(), &ep.id, "tmap")?
             .and_then(|s| serde_json::from_str(&s).ok())
     } else {
         None
@@ -160,7 +160,7 @@ pub async fn run_transcribe(
 
     let ep = resolve_or_ingest_episode(ctx, &args.target).await?;
     if !args.force {
-        if let Some(existing) = db::get_transcript(&ctx.db.lock().unwrap(), &ep.id)? {
+        if let Some(existing) = db::get_transcript(&ctx.db.lock(), &ep.id)? {
             out.ok(&existing, || {
                 println!(
                     "Transcript already exists ({}, {} segments). Pass --force to re-transcribe.",
@@ -215,7 +215,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         SharedAction::Check { reference } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
             let keys = shared::keys(&ep);
-            let hits = ops::shared_exists(ctx, std::slice::from_ref(&ep.id)).await?;
+            let hits = ops::shared_exists(ctx, std::slice::from_ref(&ep.id), None).await?;
             let available = !hits.is_empty();
             out.ok(&json!({ "episodeId": ep.id, "keys": keys, "available": available }), || {
                 println!(
@@ -228,7 +228,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         }
         SharedAction::Fetch { reference } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
-            let tr = ops::shared_transcript(ctx, &ep.id).await?;
+            let tr = ops::shared_transcript(ctx, &ep.id, None).await?;
             match tr {
                 Some(t) => out.ok(&t, || {
                     println!("Fetched shared transcript ({} segments) for {}", t.segments.len(), ep.id);
@@ -238,7 +238,7 @@ pub async fn run_shared(ctx: &CoreCtx, args: SharedArgs, out: Out) -> Result<(),
         }
         SharedAction::Publish { reference, engine, model } => {
             let ep = resolve_or_ingest_episode(ctx, &reference).await?;
-            let res = ops::share_translation(ctx, &ep.id, &engine, &model).await?;
+            let res = ops::share_translation(ctx, &ep.id, &engine, &model, None).await?;
             out.ok(&json!({ "episodeId": ep.id, "result": res }), || {
                 println!("Share result for {}: {res}", ep.id);
             });
