@@ -204,16 +204,22 @@ async fn youtube_tracks(state: State<'_, AppState>, episode_id: String) -> Res<V
 }
 
 #[tauri::command]
-async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, language: String, auto: bool) -> Res<Transcript> {
+async fn use_youtube_track(
+    state: State<'_, AppState>,
+    episode_id: String,
+    language: String,
+    auto: bool,
+    lang: Option<String>,
+) -> Res<Transcript> {
     guard::guarded(async move {
-        ops::use_youtube_track(&state.ctx, &episode_id, &language, auto).await.map_err(e)
+        ops::use_youtube_track(&state.ctx, &episode_id, &language, auto, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     guard::guarded(async move {
-        ops::fetch_official_transcript(&state.ctx, &episode_id).await.map_err(e)
+        ops::fetch_official_transcript(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
     }).await
 }
 
@@ -726,16 +732,16 @@ fn clear_audio_cache(state: State<'_, AppState>) -> Res<()> {
 }
 
 #[tauri::command]
-async fn shared_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn shared_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     guard::guarded(async move {
-        ops::shared_transcript(&state.ctx, &episode_id).await.map_err(e)
+        ops::shared_transcript(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>) -> Res<Vec<String>> {
+async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>, lang: Option<String>) -> Res<Vec<String>> {
     guard::guarded(async move {
-        ops::shared_exists(&state.ctx, &episode_ids).await.map_err(e)
+        ops::shared_exists(&state.ctx, &episode_ids, lang.as_deref()).await.map_err(e)
     }).await
 }
 
@@ -757,23 +763,35 @@ async fn transcribe(
 }
 
 #[tauri::command]
-async fn share_translation(state: State<'_, AppState>, episode_id: String, engine: String, model: String) -> Res<String> {
+async fn share_translation(
+    state: State<'_, AppState>,
+    episode_id: String,
+    engine: String,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
     guard::guarded(async move {
-        ops::share_translation(&state.ctx, &episode_id, &engine, &model).await.map_err(e)
+        ops::share_translation(&state.ctx, &episode_id, &engine, &model, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn shared_guide(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+async fn shared_guide(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<String>> {
     guard::guarded(async move {
-        ops::shared_guide(&state.ctx, &episode_id).await.map_err(e)
+        ops::shared_guide(&state.ctx, &episode_id, lang.as_deref()).await.map_err(e)
     }).await
 }
 
 #[tauri::command]
-async fn share_guide(state: State<'_, AppState>, episode_id: String, text: String, model: String) -> Res<String> {
+async fn share_guide(
+    state: State<'_, AppState>,
+    episode_id: String,
+    text: String,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
     guard::guarded(async move {
-        ops::share_guide(&state.ctx, &episode_id, &text, &model).await.map_err(e)
+        ops::share_guide(&state.ctx, &episode_id, &text, &model, lang.as_deref()).await.map_err(e)
     }).await
 }
 
@@ -1465,7 +1483,7 @@ mod live {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         for (id, source) in ids {
             let Some(ep) = db::get_episode(&conn, &id).unwrap() else { continue };
-            let hit = shared::lookup(&shared::keys(&ep)).await;
+            let hit = shared::lookup(&shared::keys(&ep), "zh-CN").await;
             println!("{source:>14} {:<40} shared: {}", ep.title.chars().take(40).collect::<String>(),
                 hit.map(|h| format!("{} lines, zh {}", h.segments.len(), h.translation.map(|t| t.items.len()).unwrap_or(0))).unwrap_or("none".into()));
         }
@@ -1491,12 +1509,12 @@ mod live {
         let extra = std::env::var("YT_IDS").unwrap_or_default();
         for id in ["tBMlXQIrYK4", "1NHPDzpfR6Y", "2hJkprFnzhY"].into_iter().chain(extra.split_whitespace()) {
             let info = youtube::video_info(id).await.unwrap();
-            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)) else { println!("{id}: no captions"); continue };
-            let zh = youtube::official_chinese(&info.tracks, &t.language).map(|z| z.language.clone());
+            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN") else { println!("{id}: no captions"); continue };
+            let zh = youtube::official_chinese(&info.tracks, &t.language, "zh-CN").map(|z| z.language.clone());
             let langs: Vec<String> = info.tracks.iter().map(|t| format!("{}{}", t.language, if t.auto { "*" } else { "" })).collect();
             println!("{id} {} → {} official_zh={zh:?} tracks={langs:?}", info.title, t.language);
             if id == "tBMlXQIrYK4" { assert!(t.language.starts_with("zh")); }
-            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language) {
+            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language, "zh-CN") {
                 let orig = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
                 let items = youtube::align(&orig, &transcript::clean(youtube::fetch_track(z).await.unwrap()));
                 println!("  coverage {}/{}; {:?} / {:?}", items.iter().filter(|x| x.is_some()).count(), items.len(), orig[3].text, items[3]);
@@ -1507,7 +1525,7 @@ mod live {
     #[ignore]
     async fn captions() {
         let info = youtube::video_info("dQw4w9WgXcQ").await.unwrap();
-        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)).unwrap();
+        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN").unwrap();
         let segs = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
         println!("{} lang={} auto={} {} blocks; {:?}", info.title, t.language, t.auto, segs.len(), &segs[..2]);
         assert!(segs.len() > 5);

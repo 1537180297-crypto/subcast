@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, rawErrorText, type AsrEvent, type Episode, type Provider, type Segment, type Transcript } from "./api";
 import { batches, batchShape, makeEpisodeContext, translateBatch, type Batch, type EpisodeContext } from "./ai";
 import { isChinese } from "./format";
-import { t } from "./i18n";
+import { lang, t, targetZh } from "./i18n";
 import { isUntranslated } from "./translationCheck";
 import { providerFor, useStore } from "../store";
 import { subtitleModeFor } from "./settings";
@@ -49,13 +49,13 @@ export async function loadTranscript(ep: Episode) {
   if (cached && (!stale || (await api.getBlob(ep.id, "track-picked")))) { patch("transcripts", ep.id, cached); return; }
   patch("officialChecked", ep.id, "searching");
   const fromShared = async () => {
-    const sh = await api.sharedTranscript(ep.id).catch(() => null);
+    const sh = await api.sharedTranscript(ep.id, lang()).catch(() => null);
     if (sh) { patch("transcripts", ep.id, sh); patch("officialChecked", ep.id, "found"); return true; }
     return false;
   };
   if (!ep.videoId && !ep.transcriptUrl && ep.transcriptType !== "qiaomu") { if (!(await fromShared())) patch("officialChecked", ep.id, "none"); return; }
   try {
-    const t = await api.fetchOfficialTranscript(ep.id);
+    const t = await api.fetchOfficialTranscript(ep.id, lang());
     if (t) {
       patch("transcripts", ep.id, t); patch("officialChecked", ep.id, "found");
       // Still not Chinese (a Chinese title over an English video): settled, don't check again on every open.
@@ -132,7 +132,7 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((res) => {
  *  terms are kept when it is remade. Null when it can't be made: translation goes on without it. */
 export async function episodeContext(ep: Episode, t: Transcript, provider: Provider, signal?: AbortSignal): Promise<EpisodeContext | null> {
   const notes = useStore.getState().settings.useShowNotes ? ((await api.fullNotes(ep.id).catch(() => null)) ?? ep.notes ?? "") : "";
-  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}`;
+  const basis = `${provider.model}|${ep.title}|${notes.length}|${t.segments.length}|${targetZh()}`;
   let old: EpisodeContext | null = null;
   try { const raw = await api.getBlob(ep.id, "ctx"); old = raw ? JSON.parse(raw) : null; } catch { old = null; }
   if (old?.basis === basis) return old;
@@ -215,7 +215,8 @@ export async function translateEpisode(
   const one = async (b: Batch) => {
     try {
       if (engine === "google") {
-        const out = await api.translateTexts(b.ids.map((i) => tr.segments[i].text));
+        const zh = targetZh();
+        const out = await api.translateTexts(b.ids.map((i) => tr.segments[i].text), zh);
         const valid = new Map<number, string>();
         const bad: number[] = [];
         b.ids.forEach((id, j) => {
@@ -231,7 +232,7 @@ export async function translateEpisode(
             for (const id of bad) {
               if (signal.aborted) break;
               try {
-                const single = await api.translateTexts([tr.segments[id].text]);
+                const single = await api.translateTexts([tr.segments[id].text], zh);
                 const text = single[0] ?? "";
                 if (!isUntranslated(tr.segments[id].text, text)) merge(new Map([[id, text]]));
                 else failed += 1;
@@ -297,7 +298,7 @@ export async function translateEpisode(
   // A finished machine translation goes to the shared library with the transcript (when sharing is on), so the
   // next listener of this episode opens it bilingual at once.
   if (!signal.aborted && (engine === "llm" || engine === "google") && !keep && !targeted && final.items.every((x, i) => !isUntranslated(tr.segments[i].text, x))) {
-    void api.shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "").catch(() => {});
+    void api.shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "", targetZh()).catch(() => {});
   }
 }
 
@@ -327,7 +328,7 @@ export async function retranslateLine(ep: Episode, tr: Transcript, index: number
       }
       if (text != null && !isUntranslated(seg.text, text)) result = text;
     } else {
-      const out = await api.translateTexts([seg.text]);
+      const out = await api.translateTexts([seg.text], targetZh());
       const text = out[0] ?? null;
       if (text != null && !isUntranslated(seg.text, text)) result = text;
     }
@@ -369,7 +370,7 @@ export function autoTranslate(ep: Episode) {
 /** Shows the video's subtitles in another of its YouTube languages. */
 export async function switchYoutubeTrack(ep: Episode, language: string, auto: boolean) {
   stopTranslation(ep.id);
-  const t = await api.useYoutubeTrack(ep.id, language, auto);
+  const t = await api.useYoutubeTrack(ep.id, language, auto, lang());
   useJobs.setState((s) => { const translations = { ...s.translations }; delete translations[ep.id]; return { translations, transcripts: { ...s.transcripts, [ep.id]: t } }; });
   autoTranslate(ep);
 }

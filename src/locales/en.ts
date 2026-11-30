@@ -2158,6 +2158,9 @@ const dict: Record<string, string> = {
   "高光金句剪辑支持智能断句、双语对齐与横竖屏一并导出": "Highlight clips with smart sentence breaks, bilingual sync & dual aspect export",
   "优化节目页左栏滚动条显示，消除切换集数时的横向跳动": "Reserved episode scrollbar gutter to prevent horizontal jitter",
   "当镜像落后于上游时自动改用 GitHub 最新 yt-dlp 组件": "Auto-fallback to latest GitHub yt-dlp release when mirror lags",
+  "「词元之外」等精选频道实时合并上游新集，订阅更新后自动刷新列表": "Real-time upstream sync for Next Token & curated channels with automatic list refresh",
+  "共享导读、共享字幕与官方字幕按简体/繁体等语言严格隔离": "Strictly isolate shared guides, shared subtitles, and official captions by language (SC/TC)",
+  "优化精选频道拉取超时控制，并自动修复旧缓存的错语种导读": "Tightened curated channel fetch timeouts and auto-repaired mismatched cached guides",
 };
 
 export default dict;

@@ -15,6 +15,15 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.3.16",
+    date: "2026-11-29",
+    items: [
+      { kind: "fix", text: tk("「词元之外」等精选频道实时合并上游新集，订阅更新后自动刷新列表") },
+      { kind: "fix", text: tk("共享导读、共享字幕与官方字幕按简体/繁体等语言严格隔离") },
+      { kind: "improve", text: tk("优化精选频道拉取超时控制，并自动修复旧缓存的错语种导读") },
+    ],
+  },
+  {
     version: "0.3.15",
     date: "2026-11-29",
     items: [
